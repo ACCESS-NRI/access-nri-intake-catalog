@@ -71,6 +71,40 @@ from access_nri_intake.source.utils import _NCFileInfo
         (["cmip6"], "Cmip6Builder", {"ensemble": False}, 74, 72, 14),
         (["cmip6"], "Cmip6Builder", {"ensemble": True}, 74, 72, 31),
         (["access-am3"], "AccessAm3Builder", {}, 4, 4, 2),
+        (
+            [
+                "cordex/BARPA",
+                "cordex/BARRA2",
+                "cordex/CCAM",
+                "cordex/NARCliM2-0",
+                "cordex/NARCliM2-0-derived",  # Includes a file was previously identified with freq=12mon
+            ],
+            "CordexBuilder",
+            {},
+            7,
+            7,
+            7,
+        ),
+        (
+            [
+                "cordex/QldFCP-2",  # Has a file that fails regex, e.g. invalid
+            ],
+            "QldFCPBuilder",
+            {},
+            2,
+            1,
+            1,
+        ),
+        (
+            [
+                "cordex/QldFCP-2-derived",
+            ],
+            "QldFCPBuilder",
+            {},
+            1,
+            1,
+            1,
+        ),
     ],
 )
 @pytest.mark.filterwarnings("ignore:Time coordinate does not include bounds")
@@ -3927,3 +3961,36 @@ def test_builder_uses_parsed_kwargs(
     with pytest.raises(TypeError):
         # BaseBuilder.__init__ should raise a TypeError here since it won't accept this.
         builder(str("fake_path"), *args, **user_kwargs)
+
+
+def test_cordex_builder_regex_fail(test_data):
+    path = list((test_data / "cordex/QldFCP-2").glob("**/doesntmatchregex.nc"))[0]
+
+    with pytest.raises(ValueError, match="Unable to match regex"):
+        builders.CordexBuilder.parser(str(path))
+
+
+@pytest.mark.parametrize(
+    "cordex_freq, cmip_freq",
+    [
+        ("yr", "1yr"),
+        ("mon", "1mon"),
+        ("day", "1day"),
+        ("6hr", "6hr"),
+        ("3hr", "3hr"),
+        ("1hr", "1hr"),
+        ("20min", "subhr"),
+        ("10min", "subhr"),
+        ("fx", "fx"),
+        ("somethingelse", ValueError()),
+        (3, TypeError()),
+        (None, TypeError()),
+    ],
+)
+def test_cordex_freq_translation(cordex_freq, cmip_freq):
+    if isinstance(cmip_freq, Exception):
+        with pytest.raises(type(cmip_freq)):
+            s = builders.CordexBuilder.map_cordex_freq_to_cmip(cordex_freq)
+    else:
+        s = builders.CordexBuilder.map_cordex_freq_to_cmip(cordex_freq)
+        assert cmip_freq == s
