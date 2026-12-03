@@ -77,12 +77,13 @@ from access_nri_intake.source.utils import _NCFileInfo
                 "cordex/BARRA2",
                 "cordex/CCAM",
                 "cordex/NARCliM2-0",
+                "cordex/NARCliM2-0-derived", # Includes a file was previously identified with freq=12mon
             ],
             "CordexBuilder",
             {},
-            6,
-            6,
-            6,
+            7,
+            7,
+            7,
         ),
         (
             [
@@ -3967,3 +3968,29 @@ def test_cordex_builder_regex_fail(test_data):
 
     with pytest.raises(ValueError, match="Unable to match regex"):
         builders.CordexBuilder.parser(str(path))
+
+
+@pytest.mark.parametrize(
+    "cordex_freq, cmip_freq",
+    [
+        ("yr", "1yr"),
+        ("mon", "1mon"),
+        ("day", "1day"),
+        ("6hr", "6hr"),
+        ("3hr", "3hr"),
+        ("1hr", "1hr"),
+        ("20min", "subhr"),
+        ("10min", "subhr"),
+        ("fx", "fx"),
+        ("somethingelse", ValueError()),
+        (3, TypeError()),
+        (None, TypeError()),
+    ],
+)
+def test_cordex_freq_translation(cordex_freq, cmip_freq):
+    if isinstance(cmip_freq, Exception):
+        with pytest.raises(type(cmip_freq)):
+            s = builders.CordexBuilder.map_cordex_freq_to_cmip(cordex_freq)
+    else:
+        s = builders.CordexBuilder.map_cordex_freq_to_cmip(cordex_freq)
+        assert cmip_freq == s

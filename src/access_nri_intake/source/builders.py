@@ -1225,7 +1225,7 @@ class CordexBuilder(BaseBuilder):
     # The following regex should match the components of the DRS
     # Note: <frequency> component shouldn't be optional but most CORDEX fx files
     #   on Gadi are missing it
-    CORDEX_DRS_REGEX = r"(?P<project_id>[^\/]+)\/(?P<mip_era>[^\/]+)\/(?P<activity_id>[^\/]+)\/([^\/]+)\/([^\/]+)\/([^\/]+)\/([^\/]+)\/([^\/]+)\/([^\/]+)\/([^\/]+)\/([^\/]+)\/([^\/]+)\/(?P<version>[^\/]+)\/(?P<variable_id>[^\/_]+)_(?P<domain_id>[^_]+)_(?P<driving_source_id>[^_]+)_(?P<driving_experiment_id>[^_]+)_(?P<driving_variant_label>[^_]+)_(?P<institution_id>[^_]+)_(?P<source_id>[^_]+)_(?P<source_configuration_id>[^_]+)(_(?P<frequency>[^_]+))?(_(?P<StartTime>\d+)-(?P<EndTime>\d+))?\.nc"
+    CORDEX_DRS_REGEX = r"(?P<project_id>[^\/]+)\/(?P<mip_era>[^\/]+)\/(?P<activity_id>[^\/]+)\/([^\/]+)\/([^\/]+)\/([^\/]+)\/([^\/]+)\/([^\/]+)\/([^\/]+)\/([^\/]+)\/(?P<frequency>[^\/]+)\/([^\/]+)\/(?P<version>[^\/]+)\/(?P<variable_id>[^\/_]+)_(?P<domain_id>[^_]+)_(?P<driving_source_id>[^_]+)_(?P<driving_experiment_id>[^_]+)_(?P<driving_variant_label>[^_]+)_(?P<institution_id>[^_]+)_(?P<source_id>[^_]+)_(?P<source_configuration_id>[^_]+)(_([^_]+))?(_(?P<StartTime>\d+)-(?P<EndTime>\d+))?\.nc"
     # This list indicates which metadata to extract from the path
     CORDEX_DRS_METADATA = [
         "activity_id",
@@ -1233,6 +1233,7 @@ class CordexBuilder(BaseBuilder):
         "driving_experiment_id",
         "driving_source_id",
         "driving_variant_label",
+        "frequency", # Frequency from CORDEX DRS is more reliable
         "institution_id",
         "mip_era",
         "project_id",
@@ -1241,6 +1242,16 @@ class CordexBuilder(BaseBuilder):
         "variable_id",
         "version",
     ]
+
+    # Mapping of CORDEX frequencies to CMIP
+    CORDEX_TO_CMIP_FREQS = {
+        r"yr": "1yr",
+        r"mon": "1mon",
+        r"day": "1day",
+        r"(?P<x>\d+)hr": "{x}hr",
+        r"(?P<x>\d+)min": "subhr",
+        r"fx": "fx",
+    }
 
     def __init__(self, path, **kwargs):
         """
@@ -1281,13 +1292,32 @@ class CordexBuilder(BaseBuilder):
         output_nc_info = cls.parse_ncfile(file)
         ncinfo_dict = output_nc_info.to_dict()
 
-        # All these cordex datasets  are atmos
+        # All these cordex datasets are atmos
         if not ncinfo_dict["realm"]:
             ncinfo_dict["realm"] = "atmos"
 
         # Fetch additional metadata from the path
         extra_metadata = cls.get_extra_metadata_from_file(file)
+
+        # Map the CORDEX frequencies back to CMIP vocab
+        if 'frequency' in extra_metadata:
+            extra_metadata['frequency'] = cls.map_cordex_freq_to_cmip(extra_metadata['frequency'])
+
         return ncinfo_dict | extra_metadata
+
+    @classmethod
+    def map_cordex_freq_to_cmip(cls, cordex_freq):
+        """
+        Map CORDEX frequencies strings to CMIP ones using the
+        CordexBuilder.CORDEX_TO_CMIP_FREQS dictionary.
+        E.g. "yr" => "1yr" or "mon" => "1mon"
+        """
+        for cordex_regx, cmip_str in cls.CORDEX_TO_CMIP_FREQS.items():
+            if m:=re.search(cordex_regx, cordex_freq):
+                cmip_freq = cmip_str.format(**m.groupdict())
+                return cmip_freq
+        else:
+            raise ValueError(f"Unable to map CORDEX frequency to CMIP vocab: {cordex_freq}")
 
     @classmethod
     def get_extra_metadata_from_file(cls, file):
@@ -1316,6 +1346,7 @@ class QldFCPBuilder(CordexBuilder):
             "driving_experiment_id",
             "driving_source_id",
             "driving_variant_label",
+            "frequency",
             "mip_era",
             "project_id",
             "source_id",
