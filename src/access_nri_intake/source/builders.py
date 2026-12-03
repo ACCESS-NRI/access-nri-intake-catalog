@@ -1318,10 +1318,10 @@ class CordexBuilder(BaseBuilder):
             if m := re.search(cordex_regx, cordex_freq):
                 cmip_freq = cmip_str.format(**m.groupdict())
                 return cmip_freq
-        else:
-            raise ValueError(
-                f"Unable to map CORDEX frequency to CMIP vocab: {cordex_freq}"
-            )
+
+        raise ValueError(
+            f"Unable to map CORDEX frequency to CMIP vocab: {cordex_freq}"
+        )
 
     @classmethod
     def get_extra_metadata_from_file(cls, file):
