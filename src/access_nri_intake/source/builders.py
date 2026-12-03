@@ -1233,7 +1233,7 @@ class CordexBuilder(BaseBuilder):
         "driving_experiment_id",
         "driving_source_id",
         "driving_variant_label",
-        "frequency", # Frequency from CORDEX DRS is more reliable
+        "frequency",  # Frequency from CORDEX DRS is more reliable
         "institution_id",
         "mip_era",
         "project_id",
@@ -1300,8 +1300,10 @@ class CordexBuilder(BaseBuilder):
         extra_metadata = cls.get_extra_metadata_from_file(file)
 
         # Map the CORDEX frequencies back to CMIP vocab
-        if 'frequency' in extra_metadata:
-            extra_metadata['frequency'] = cls.map_cordex_freq_to_cmip(extra_metadata['frequency'])
+        if "frequency" in extra_metadata:
+            extra_metadata["frequency"] = cls.map_cordex_freq_to_cmip(
+                extra_metadata["frequency"]
+            )
 
         return ncinfo_dict | extra_metadata
 
@@ -1313,11 +1315,13 @@ class CordexBuilder(BaseBuilder):
         E.g. "yr" => "1yr" or "mon" => "1mon"
         """
         for cordex_regx, cmip_str in cls.CORDEX_TO_CMIP_FREQS.items():
-            if m:=re.search(cordex_regx, cordex_freq):
+            if m := re.search(cordex_regx, cordex_freq):
                 cmip_freq = cmip_str.format(**m.groupdict())
                 return cmip_freq
         else:
-            raise ValueError(f"Unable to map CORDEX frequency to CMIP vocab: {cordex_freq}")
+            raise ValueError(
+                f"Unable to map CORDEX frequency to CMIP vocab: {cordex_freq}"
+            )
 
     @classmethod
     def get_extra_metadata_from_file(cls, file):

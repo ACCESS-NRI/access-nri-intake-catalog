@@ -77,7 +77,7 @@ from access_nri_intake.source.utils import _NCFileInfo
                 "cordex/BARRA2",
                 "cordex/CCAM",
                 "cordex/NARCliM2-0",
-                "cordex/NARCliM2-0-derived", # Includes a file was previously identified with freq=12mon
+                "cordex/NARCliM2-0-derived",  # Includes a file was previously identified with freq=12mon
             ],
             "CordexBuilder",
             {},
