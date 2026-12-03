@@ -1305,6 +1305,10 @@ class CordexBuilder(BaseBuilder):
                 extra_metadata["frequency"]
             )
 
+        # Duplicate "source_id" as "model" to allow the source_id/model to be collated
+        # by the online catalogue
+        extra_metadata["model"] = extra_metadata["source_id"]
+
         return ncinfo_dict | extra_metadata
 
     @classmethod
