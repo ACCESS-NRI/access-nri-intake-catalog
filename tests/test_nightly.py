@@ -13,6 +13,7 @@ from access_nri_intake.cli import _add_source_to_catalog, _parse_build_inputs
 spec = importlib.util.spec_from_file_location(
     "nightly_control", Path(__file__).parents[1] / "bin/nightly/control.py"
 )
+assert spec is not None and spec.loader is not None
 control = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(control)
 
@@ -235,6 +236,30 @@ def test_missing_project_membership_is_fatal(monkeypatch):
     monkeypatch.setattr(control.os, "getgroups", lambda: [])
     with pytest.raises(RuntimeError, match="jk72"):
         control.preflight("gdata/jk72")
+
+
+def test_ambiguous_submission_blocks_retries(tmp_path, monkeypatch):
+    (tmp_path / "repository").mkdir()
+    monkeypatch.setattr(control, "preflight", lambda storage: None)
+
+    def fake_command(args, cwd=None):
+        if args[0].endswith("qsub"):
+            raise RuntimeError("submission connection lost")
+        if args[1] == "rev-parse":
+            return "a" * 40
+        if args[1] == "worktree":
+            directory = Path(args[-2]) / "bin"
+            directory.mkdir(parents=True)
+            (directory / "build_all.sh").write_text("#PBS -l storage=gdata/xp65\n")
+        return ""
+
+    monkeypatch.setattr(control, "command", fake_command)
+    settings = {"analysis_module": "conda/analysis3-26.11"}
+    state = control.submit(tmp_path, settings, "a" * 40, "1-1", "2026-12-06")
+    assert state["status"] == "unresolved"
+    assert not (tmp_path / "runs/1-1/result.json").exists()
+    with pytest.raises(RuntimeError, match="earlier build"):
+        control.submit(tmp_path, settings, "a" * 40, "1-2", "2026-12-06")
 
 
 @pytest.mark.parametrize("publish_requested", [False, True])
