@@ -193,6 +193,8 @@ def submit(root, settings, sha, run_id, date):  # noqa: PLR0912
                 "module use /apps/Modules/modulefiles /g/data/xp65/public/modules",
                 "module load openmpi",
                 "export PYTHONNOUSERSITE=1",
+                "export POLARS_MAX_THREADS=${PBS_NCPUS:-1}",
+                "export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1",
                 "export PYTHONPATH=" + quoted_run + "/code/src",
                 "cd " + quoted_run,
                 "/g/data/xp65/public/apps/med_conda_scripts/"

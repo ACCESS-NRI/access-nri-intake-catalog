@@ -276,6 +276,7 @@ def test_worker_with_real_netcdf_fixtures(
     for source in config["sources"]:
         source["metadata_yaml"] = str(test_data / source["metadata_yaml"])
         source["path"] = [str(test_data / p) for p in source["path"]]
+        source["joblib_parallel_kwargs"] = {"n_jobs": 1}
     config_path = config_dir / "test.yaml"
     config_path.write_text(yaml.safe_dump(config))
     monkeypatch.setattr(
@@ -320,3 +321,5 @@ def test_worker_with_real_netcdf_fixtures(
         assert not (public / "v2026-12-06").exists()
         assert (run / "candidate/.v2026-12-06/metacatalog.parquet").exists()
     assert (run / "inputs.json").exists()
+    snapshot_config = yaml.safe_load((run / "inputs/test.yaml").read_text())
+    assert snapshot_config["sources"][0]["joblib_parallel_kwargs"]["n_jobs"] == 1

@@ -60,6 +60,8 @@ hashes, the previous catalog descriptor, environment inventory, logs, and a
 durable result. The manual script's config list and storage request remain the
 authoritative input list. Source catalog data itself is live and can change
 during a build; metadata hashes are provenance, not a snapshot of all raw data.
+Builder workers and Polars threads are capped at the PBS CPU allocation;
+BLAS/OpenMP use one thread per worker to avoid nested oversubscription.
 
 Builds use ``--strict --no_concretize`` in a private candidate directory. Strict
 mode rejects invalid experiment metadata and failed sources. Validation checks

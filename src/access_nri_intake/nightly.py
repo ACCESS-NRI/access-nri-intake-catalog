@@ -57,6 +57,15 @@ def snapshot(checkout, run):
         config_path = checkout / "config" / name
         config = yaml.safe_load(config_path.read_text())
         for source in config["sources"]:
+            if config.get("builder"):
+                # multiprocessing.cpu_count() can see an entire shared PBS node.
+                # Respect our allocation even when a builder defaults to all CPUs.
+                allocation = max(1, int(os.environ.get("PBS_NCPUS", "1")))
+                parallel = source.setdefault("joblib_parallel_kwargs", {})
+                requested = parallel.get("n_jobs", allocation)
+                parallel["n_jobs"] = (
+                    min(requested, allocation) if requested > 0 else allocation
+                )
             metadata_path = Path(source["metadata_yaml"])
             # Repo-owned metadata must come from the same immutable checkout.
             prefix = "/g/data/xp65/admin/access-nri-intake-catalog/"
