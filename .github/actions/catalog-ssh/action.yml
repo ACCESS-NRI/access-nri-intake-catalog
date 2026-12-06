@@ -1,0 +1,41 @@
+name: Configure restricted catalog SSH
+description: Install the dedicated build key with pinned host keys
+inputs:
+  key:
+    required: true
+    description: Dedicated restricted SSH private key
+  known-hosts:
+    required: true
+    description: Independently verified Gadi host keys
+  user:
+    required: true
+    description: NCI account with access to all indexed projects
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        BUILD_KEY: ${{ inputs.key }}
+        KNOWN_HOSTS: ${{ inputs.known-hosts }}
+        BUILD_USER: ${{ inputs.user }}
+      run: |
+        set -euo pipefail
+        [[ "$BUILD_USER" =~ ^[a-zA-Z0-9_]+$ ]]
+        test -n "$BUILD_KEY"
+        test -n "$KNOWN_HOSTS"
+        install -d -m 700 ~/.ssh
+        printf '%s\n' "$BUILD_KEY" > ~/.ssh/catalog_build
+        printf '%s\n' "$KNOWN_HOSTS" >> ~/.ssh/known_hosts
+        cat >> ~/.ssh/config <<EOF
+        Host catalog-build
+          HostName gadi.nci.org.au
+          User $BUILD_USER
+          IdentityFile ~/.ssh/catalog_build
+          IdentitiesOnly yes
+          BatchMode yes
+          StrictHostKeyChecking yes
+          ForwardAgent no
+          ForwardX11 no
+          ConnectTimeout 30
+        EOF
+        chmod 600 ~/.ssh/catalog_build ~/.ssh/config ~/.ssh/known_hosts

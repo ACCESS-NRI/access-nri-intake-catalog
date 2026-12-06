@@ -1,0 +1,179 @@
+name: Nightly Gadi catalog
+
+on:
+  schedule:
+    - cron: '17 14 * * *' # 00:17 Australia/Brisbane; version date uses the same zone.
+    - cron: '7,37 * * * *' # Reconcile asynchronous PBS jobs without holding a runner.
+  workflow_dispatch:
+    inputs:
+      submit:
+        description: Submit a new build (false only checks existing jobs)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  statuses: write
+
+concurrency:
+  group: catalog-nightly
+  cancel-in-progress: false
+
+jobs:
+  submit:
+    if: >-
+      github.ref == 'refs/heads/main' && vars.GADI_NIGHTLY_ENABLED == 'true' &&
+      (github.event.schedule == '17 14 * * *' ||
+       (github.event_name == 'workflow_dispatch' && inputs.submit))
+    runs-on: ubuntu-latest
+    environment: catalog-nightly
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/catalog-ssh
+        with:
+          user: ${{ vars.GADI_NIGHTLY_USER }}
+          key: ${{ secrets.GADI_CATALOG_BUILD_KEY }}
+          known-hosts: ${{ secrets.GADI_CATALOG_KNOWN_HOSTS }}
+      - name: Submit the exact main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version_date=$(TZ=Australia/Brisbane date +%F)
+          ssh catalog-build "submit $GITHUB_SHA $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT $version_date" > submitted.json
+          cat submitted.json
+          status=$(jq -r .status submitted.json)
+          commit_state=pending
+          if [ "$status" = failed ]; then commit_state=failure; fi
+          if [ "$status" = validated ] || [ "$status" = published ]; then commit_state=success; fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -f state="$commit_state" -f context=catalog/nightly \
+            -f description="Nightly catalog: $status" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+  discover:
+    needs: submit
+    if: >-
+      always() && github.ref == 'refs/heads/main' && vars.GADI_NIGHTLY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: catalog-nightly
+    timeout-minutes: 5
+    outputs:
+      runs: ${{ steps.poll.outputs.runs }}
+      stale: ${{ steps.poll.outputs.stale }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/catalog-ssh
+        with:
+          user: ${{ vars.GADI_NIGHTLY_USER }}
+          key: ${{ secrets.GADI_CATALOG_BUILD_KEY }}
+          known-hosts: ${{ secrets.GADI_CATALOG_KNOWN_HOSTS }}
+      - name: Inspect PBS and durable results
+        id: poll
+        run: |
+          set -euo pipefail
+          ssh catalog-build poll > status.json
+          echo "runs=$(jq -c .runs status.json)" >> "$GITHUB_OUTPUT"
+          echo "stale=$(jq -r .stale status.json)" >> "$GITHUB_OUTPUT"
+
+  report:
+    needs: discover
+    if: always() && needs.discover.result == 'success' && needs.discover.outputs.runs != '[]'
+    runs-on: ubuntu-latest
+    environment: catalog-nightly
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        build: ${{ fromJSON(needs.discover.outputs.runs) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/catalog-ssh
+        with:
+          user: ${{ vars.GADI_NIGHTLY_USER }}
+          key: ${{ secrets.GADI_CATALOG_BUILD_KEY }}
+          known-hosts: ${{ secrets.GADI_CATALOG_KNOWN_HOSTS }}
+      - name: Collect build evidence
+        env:
+          RUN_ID: ${{ matrix.build.run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+-[0-9]+$ ]]
+          ssh catalog-build "log $RUN_ID" > build-report.txt
+          cat build-report.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: catalog-${{ matrix.build.run_id }}
+          path: build-report.txt
+          retention-days: 30
+      - name: Configure mirroring credentials
+        if: matrix.build.status == 'published'
+        env:
+          MIRROR_KEY: ${{ secrets.DEPLOY_KEY }}
+          MIRROR_HOSTS: ${{ secrets.GADI_KNOWN_HOSTS }}
+          NECTAR_CLOUDS_YAML: ${{ secrets.NECTAR_CLOUDS_YAML }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$MIRROR_KEY" > ~/.ssh/id_gadi_xp65_ci
+          printf '%s\n' "$MIRROR_HOSTS" >> ~/.ssh/known_hosts
+          cat >> ~/.ssh/config <<'EOF'
+          Host xp65_ci-dm
+            HostName gadi-dm.nci.org.au
+            User xp65_ci
+            IdentityFile ~/.ssh/id_gadi_xp65_ci
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            BatchMode yes
+          EOF
+          chmod 600 ~/.ssh/id_gadi_xp65_ci
+          install -d -m 700 ~/.config/openstack
+          printf '%s\n' "$NECTAR_CLOUDS_YAML" > ~/.config/openstack/clouds.yaml
+          chmod 600 ~/.config/openstack/clouds.yaml
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        if: matrix.build.status == 'published'
+        with:
+          environments: default
+          frozen: true
+      - name: Mirror only the verified published version
+        if: matrix.build.status == 'published'
+        env:
+          CATALOG_VERSION: ${{ matrix.build.version }}
+        run: pixi run mirror-to-cloud --catalog-version "$CATALOG_VERSION"
+      - name: Record the outcome and acknowledge delivery
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ matrix.build.run_id }}
+          BUILD_SHA: ${{ matrix.build.sha }}
+          BUILD_STATUS: ${{ matrix.build.status }}
+          STEPS_OK: ${{ job.status == 'success' }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+-[0-9]+$ ]]
+          [[ "$BUILD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          result=success
+          if [ "$BUILD_STATUS" = failed ] || [ "$STEPS_OK" != true ]; then result=failure; fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$BUILD_SHA" \
+            -f state="$result" -f context=catalog/nightly \
+            -f description="Nightly catalog: $BUILD_STATUS; report/mirror: $STEPS_OK" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [ "$STEPS_OK" = true ]; then ssh catalog-build "ack $RUN_ID"; fi
+          printf 'Catalog build `%s`: **%s**\n' "$RUN_ID" "$BUILD_STATUS" >> "$GITHUB_STEP_SUMMARY"
+          [ "$result" = success ]
+
+  freshness:
+    needs: discover
+    if: always() && needs.discover.result == 'success' && needs.discover.outputs.stale == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo '::error::No validated nightly catalog in the last 48 hours. Check source access, PBS, and schedule enablement.'
+          exit 1

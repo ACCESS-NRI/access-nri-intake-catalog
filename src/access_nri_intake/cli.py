@@ -315,6 +315,7 @@ def _parse_build_inputs(
     build_path: str | Path,
     data_base_path: str | Path,
     previous_version_directory: Path | None,
+    strict: bool = False,
 ) -> list[tuple[str, dict]]:
     """
     Parse build inputs into a list of tuples of CatalogManager methods and args to
@@ -364,6 +365,8 @@ def _parse_build_inputs(
                     Path(data_base_path) / metadata_yaml, versioned_exp_schema
                 )
             except jsonschema.exceptions.ValidationError:
+                if strict:
+                    raise
                 warnings.warn(
                     rf"Failed to validate metadata.yaml @ {Path(metadata_yaml).parent}. See traceback for details: {traceback.format_exc()}"
                 )
@@ -408,12 +411,14 @@ def _check_build_args(args_list: list[dict]) -> None:
         )
 
 
-def _add_source_to_catalog(
+def _add_source_to_catalog(  # noqa: PLR0913
     cm: CatalogManager,
     method: str,
     src_args: dict,
     metacatalog_path: str | Path,
     logger: logging.Logger | None,
+    *,
+    strict: bool = False,
 ):
     """
     Add an experiment to the catalog.
@@ -423,6 +428,8 @@ def _add_source_to_catalog(
     try:
         getattr(cm, method)(**src_args)
     except Exception as e:  # actually valid for once - it may raise naked Exceptions
+        if strict:
+            raise
         warnings.warn(
             f"Unable to add {src_args['name']} to catalog - continuing. Error: {str(e)}\n{traceback.format_exc()}"
         )
@@ -655,6 +662,12 @@ def build(  # noqa: PLR0912, PLR0915 # Allow this func to be long and branching
         ),
     )
 
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail if metadata validation or adding any configured source fails.",
+    )
+
     args = parser.parse_args(argv)
     config_yamls = args.config_yaml
     build_base_path = args.build_base_path
@@ -726,6 +739,7 @@ def build(  # noqa: PLR0912, PLR0915 # Allow this func to be long and branching
         build_path,
         data_base_path,
         previous_version_directory=prev_version_dir,
+        strict=args.strict,
     )
     _check_build_args([parsed_source[1] for parsed_source in parsed_sources])
 
@@ -757,7 +771,9 @@ def build(  # noqa: PLR0912, PLR0915 # Allow this func to be long and branching
     # Build the catalog
     cm = CatalogManager(path=metacatalog_path, use_parquet=use_parquet)
     for method, src_args in parsed_sources:
-        _add_source_to_catalog(cm, method, src_args, metacatalog_path, logger=logger)
+        _add_source_to_catalog(
+            cm, method, src_args, metacatalog_path, logger=logger, strict=args.strict
+        )
 
     # Write catalog yaml file
     # Should fail LOUD

@@ -1,0 +1,295 @@
+"""Snapshot, build and validate an unpublished nightly catalog inside PBS."""
+
+import hashlib
+import importlib.metadata
+import json
+import os
+import re
+import shlex
+import sys
+import traceback
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+import polars as pl
+import xarray as xr
+import yaml
+
+from access_nri_intake.cli import build, concretize
+from access_nri_intake.utils import get_versioned_schema, load_metadata_yaml
+
+
+def write_json(path, value):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, indent=2) + "\n")
+    temporary.replace(path)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def local_path(value):
+    parsed = urlsplit(value)
+    if parsed.scheme == "file" and parsed.netloc in {"", "localhost"}:
+        return Path(unquote(parsed.path))
+    if parsed.scheme:
+        raise RuntimeError(f"Expected a local catalog asset: {value}")
+    return Path(value)
+
+
+def build_spec(checkout):
+    """Keep the manual build's config list and PBS storage request authoritative."""
+    script = (checkout / "bin/build_all.sh").read_text()
+    configs = shlex.split(re.search(r"^CONFIGS=\((.*?)\)", script, re.M).group(1))
+    storage = re.search(r"^#PBS -l storage=(\S+)", script, re.M).group(1)
+    return configs, storage
+
+
+def snapshot(checkout, run):
+    configs, storage = build_spec(checkout)
+    directory = run / "inputs"
+    directory.mkdir()
+    expected = []
+    paths = []
+    manifest = {}
+    for name in configs:
+        config_path = checkout / "config" / name
+        config = yaml.safe_load(config_path.read_text())
+        for source in config["sources"]:
+            metadata_path = Path(source["metadata_yaml"])
+            # Repo-owned metadata must come from the same immutable checkout.
+            prefix = "/g/data/xp65/admin/access-nri-intake-catalog/"
+            if str(metadata_path).startswith(prefix):
+                metadata_path = checkout / str(metadata_path)[len(prefix) :]
+            raw = metadata_path.read_bytes()
+            metadata = yaml.safe_load(raw)
+            load_metadata_yaml(
+                metadata_path, get_versioned_schema(metadata.get("schema_version"))
+            )
+            expected.append(metadata["name"])
+            target = directory / f"metadata-{len(expected)}.yaml"
+            target.write_bytes(raw)
+            manifest[str(metadata_path)] = hashlib.sha256(raw).hexdigest()
+            source["metadata_yaml"] = str(target)
+            for path in source["path"]:
+                p = Path(path)
+                if not p.exists() or not os.access(p, os.R_OK):
+                    raise RuntimeError(f"Required source is unavailable: {path}")
+        target = directory / name
+        target.write_text(yaml.safe_dump(config))
+        manifest[str(config_path)] = digest(config_path)
+        paths.append(str(target))
+    if len(expected) != len(set(expected)):
+        raise RuntimeError("Duplicate source names in nightly inputs")
+    write_json(
+        run / "inputs.json",
+        {"sha256": manifest, "expected": expected, "storage": storage},
+    )
+    return paths, set(expected)
+
+
+def check_counts(previous, current, maximum_drop):
+    removed = set(previous) - set(current)
+    if removed:
+        raise RuntimeError(f"Sources disappeared: {sorted(removed)}")
+    for name, count in current.items():
+        if count <= 0:
+            raise RuntimeError(f"Empty source: {name}")
+        old = previous.get(name, 0)
+        if old and count < old * (1 - maximum_drop):
+            raise RuntimeError(f"Unexpected row decrease for {name}: {old} -> {count}")
+
+
+def source_tables(catalog):
+    frame = pl.read_parquet(catalog)
+    paths = {}
+    # The metacatalog stores serialized Intake YAML, not a filename, in `yaml`.
+    for name, serialized in frame.select("name", "yaml").unique().iter_rows():
+        source = yaml.safe_load(serialized)["sources"][name]
+        path = local_path(source["args"]["obj"])
+        if name in paths and paths[name] != path:
+            raise RuntimeError(f"Conflicting datastore references for {name}")
+        paths[name] = path
+    return paths
+
+
+def inspect_source(path, sample):
+    descriptor = json.loads(path.read_text())
+    table = local_path(descriptor["catalog_file"])
+    if not table.is_absolute():
+        table = path.parent / table
+    if table.suffix != ".parquet":
+        raise RuntimeError(f"Expected parquet source: {table}")
+    lf = pl.scan_parquet(table)
+    count = lf.select(pl.len()).collect().item()
+    if count == 0:
+        raise RuntimeError(f"Empty datastore: {path}")
+    if sample:
+        column = descriptor["assets"]["column_name"]
+        asset = local_path(lf.select(column).head(1).collect().item())
+        if not asset.exists():
+            raise RuntimeError(f"Representative asset missing: {asset}")
+        fmt = descriptor["assets"].get("format")
+        if fmt == "netcdf":
+            with xr.open_dataset(asset, decode_times=False) as dataset:
+                if not dataset.variables:
+                    raise RuntimeError(f"Representative dataset is empty: {asset}")
+        elif fmt == "zarr":
+            with xr.open_zarr(asset, decode_times=False) as dataset:
+                if not dataset.variables:
+                    raise RuntimeError(f"Representative dataset is empty: {asset}")
+        else:
+            raise RuntimeError(f"No representative reader for asset format {fmt!r}")
+    invalid = json.loads(
+        pl.read_parquet_metadata(table).get("access_nri_intake.invalid_assets", "[]")
+    )
+    return count, set(invalid)
+
+
+def validate(candidate, expected, previous, maximum_drop=0.01):
+    current_tables = source_tables(candidate / "metacatalog.parquet")
+    if set(current_tables) != expected:
+        raise RuntimeError(
+            f"Source mismatch: missing={sorted(expected - set(current_tables))}, unexpected={sorted(set(current_tables) - expected)}"
+        )
+    previous_tables = (
+        source_tables(previous / "metacatalog.parquet") if previous else {}
+    )
+    counts, old_counts = {}, {}
+    for name, path in current_tables.items():
+        count, invalid = inspect_source(path, sample=True)
+        old_invalid = set()
+        if name in previous_tables:
+            old_counts[name], old_invalid = inspect_source(
+                previous_tables[name], sample=False
+            )
+        if invalid - old_invalid:
+            raise RuntimeError(
+                f"New invalid assets in {name}: {len(invalid - old_invalid)}"
+            )
+        counts[name] = count
+    removed = set(previous_tables) - set(current_tables)
+    if removed:
+        raise RuntimeError(f"Sources disappeared: {sorted(removed)}")
+    check_counts(old_counts, counts, maximum_drop)
+    return {"sources": len(counts), "rows": counts, "previous_rows": old_counts}
+
+
+def publish(candidate, public, version, previous_digest):
+    """Move the validated candidate onto the public filesystem before promotion."""
+    if digest(public / "catalog.yaml") != previous_digest:
+        raise RuntimeError(
+            "Public catalog changed during the build; refusing promotion"
+        )
+    hidden = public / f".{version}"
+    if hidden.exists() or (public / version).exists():
+        raise RuntimeError("Version already exists; automatic overwrite is forbidden")
+    old_prefix, new_prefix = str(candidate), str(hidden)
+    metacat = candidate / "metacatalog.parquet"
+    pl.read_parquet(metacat).with_columns(
+        pl.col("yaml").str.replace(old_prefix, new_prefix, literal=True)
+    ).write_parquet(metacat)
+    for path in (candidate / "source").glob("*.json"):
+        data = json.loads(path.read_text())
+        data["catalog_file"] = data["catalog_file"].replace(old_prefix, new_prefix, 1)
+        path.write_text(json.dumps(data))
+    descriptor = candidate / "catalog.yaml"
+    data = yaml.safe_load(descriptor.read_text())
+    for source in data["sources"].values():
+        source["args"]["path"] = source["args"]["path"].replace(
+            str(candidate.parent), str(public), 1
+        )
+    descriptor.write_text(yaml.safe_dump(data))
+    # Both trees live on xp65. Preserve public readability after leaving private staging.
+    for path in candidate.rglob("*"):
+        path.chmod(0o755 if path.is_dir() else 0o644)
+    candidate.chmod(0o755)
+    candidate.rename(hidden)
+    concretize(
+        [
+            "--build_base_path",
+            str(public),
+            "--catalog_base_path",
+            str(public),
+            "--version",
+            version,
+            "--catalog_file",
+            "metacatalog.parquet",
+        ]
+    )
+
+
+def run_build(run):
+    state = json.loads((run / "state.json").read_text())
+    public = Path(state["public_path"])
+    checkout = run / "code"
+    candidate_base = run / "candidate"
+    candidate_base.mkdir()
+    candidate = candidate_base / f".{state['version']}"
+    baseline = public / "catalog.yaml"
+    original = baseline.read_bytes()
+    (run / "previous-catalog.yaml").write_bytes(original)
+    previous_digest = hashlib.sha256(original).hexdigest()
+    descriptor = yaml.safe_load(original)
+    previous_version = descriptor["sources"]["access_nri_pq"]["parameters"]["version"][
+        "default"
+    ]
+    # VersionHandler may rename catalog.yaml when compatibility changes, even
+    # with --no_concretize. Give it a private baseline and a read-only reference
+    # to the previous sources for reuse; never the live descriptor directory.
+    (candidate_base / "catalog.yaml").write_bytes(original)
+    (candidate_base / previous_version).symlink_to(
+        public / previous_version, target_is_directory=True
+    )
+    configs, expected = snapshot(checkout, run)
+    write_json(
+        run / "environment.json",
+        {
+            "python": sys.version,
+            "commit": state["sha"],
+            "module": state["analysis_module"],
+            "packages": {
+                d.metadata["Name"]: d.version
+                for d in importlib.metadata.distributions()
+            },
+        },
+    )
+    build(
+        [
+            *configs,
+            "--build_base_path",
+            str(candidate_base),
+            "--catalog_base_path",
+            str(candidate_base),
+            "--version",
+            state["version"],
+            "--use_parquet",
+            "--no_concretize",
+            "--strict",
+        ]
+    )
+    report = validate(candidate, expected, public / previous_version)
+    write_json(run / "validation.json", report)
+    if state["publish"]:
+        publish(candidate, public, state["version"], previous_digest)
+    return {
+        "status": "published" if state["publish"] else "validated",
+        "validation": report,
+    }
+
+
+def main():
+    os.umask(0o022)
+    run = Path(sys.argv[1]).resolve()
+    try:
+        result = run_build(run)
+    except Exception as exc:
+        traceback.print_exc()
+        write_json(run / "result.json", {"status": "failed", "error": str(exc)})
+        raise
+    write_json(run / "result.json", result)
+
+
+if __name__ == "__main__":
+    main()
