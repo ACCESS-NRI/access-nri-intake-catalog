@@ -41,7 +41,7 @@ jobs:
           show-channel-urls: true
 
       - name: Build and upload the conda package
-        uses: ACCESS-NRI/action-build-and-upload-conda-packages@v3.1.0
+        uses: ACCESS-NRI/action-build-and-upload-conda-packages@v3.2.0
         with:
           meta_yaml_dir: .conda
           user: accessnri
