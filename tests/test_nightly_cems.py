@@ -110,6 +110,18 @@ def test_allowlist_matches_the_exact_retained_trial_manifest():
     assert MISSING in paths and RESTORED in paths and UNKNOWN not in paths
 
 
+def test_expanding_the_allowlist_requires_a_reviewed_manifest(monkeypatch):
+    monkeypatch.setitem(cems.MONTHS, "v4-0", 524)
+    with pytest.raises(RuntimeError, match="differs from the reviewed trial"):
+        cems.known_paths.__wrapped__()
+
+
+def test_missing_path_policy_is_limited_to_cems(asset_status):
+    unrelated = "/g/data/rt52/era5/unrelated.nc"
+    asset_status[unrelated] = FileNotFoundError(2, "No such file", unrelated)
+    assert cems.missing_paths([MISSING, unrelated]) == {MISSING}
+
+
 def test_filter_preserves_restored_files_footer_and_other_sources(
     tmp_path, test_data, asset_status
 ):
@@ -179,6 +191,42 @@ def test_count_guard_accounts_only_for_known_missing_rows(
     pl.read_parquet(table).head(1).write_parquet(table)
     with pytest.raises(RuntimeError, match="Unexpected row decrease"):
         nightly.validate(candidate, {cems.SOURCE}, previous)
+
+
+def test_unknown_missing_baseline_rows_are_not_subtracted(
+    tmp_path, test_data, asset_status
+):
+    previous = make_era5(tmp_path / "old", test_data, (MISSING, UNKNOWN))
+    candidate = make_era5(tmp_path / "new", test_data, paths=())
+    asset_status[UNKNOWN] = FileNotFoundError(2, "No such file", UNKNOWN)
+    with pytest.raises(RuntimeError, match="Unexpected row decrease.*3 -> 2"):
+        nightly.validate(candidate, {cems.SOURCE}, previous)
+
+
+def test_exclusion_cannot_empty_era5(tmp_path, test_data, asset_status):
+    candidate = make_era5(tmp_path / "new", test_data)
+    table = candidate / f"source/{cems.SOURCE}.parquet"
+    pl.read_parquet(table).filter(pl.col("path") == MISSING).write_parquet(table)
+    before = table.read_bytes()
+    with pytest.raises(RuntimeError, match="would empty the ERA5 source"):
+        nightly.exclude_missing_cems(candidate)
+    assert table.read_bytes() == before
+
+
+def test_relative_parquet_reference_and_unsupported_format(
+    tmp_path, test_data, asset_status
+):
+    candidate = make_era5(tmp_path / "new", test_data)
+    path = candidate / f"source/{cems.SOURCE}.json"
+    descriptor = json.loads(path.read_text())
+    descriptor["catalog_file"] = f"{cems.SOURCE}.parquet"
+    path.write_text(json.dumps(descriptor))
+    assert nightly.exclude_missing_cems(candidate)["excluded_rows"] == 1
+    assert nightly.validate(candidate, {cems.SOURCE}, None)["rows"][cems.SOURCE] == 2
+    descriptor["catalog_file"] = f"{cems.SOURCE}.csv"
+    path.write_text(json.dumps(descriptor))
+    with pytest.raises(RuntimeError, match="Expected parquet source"):
+        nightly.exclude_missing_cems(candidate)
 
 
 def test_already_corrected_upstream_and_previous_catalogs(
