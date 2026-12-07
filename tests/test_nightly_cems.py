@@ -20,6 +20,7 @@ def asset_status(tmp_path, monkeypatch):
     sample = tmp_path / "sample.nc"
     sample.touch()
     original = Path.stat
+    original_exists = Path.exists
     available = original(sample)
     errors = {MISSING: FileNotFoundError(2, "No such file", MISSING)}
 
@@ -31,6 +32,16 @@ def asset_status(tmp_path, monkeypatch):
             return available
         return original(path, *args, **kwargs)
 
+    def exists(path, *args, **kwargs):
+        # Python 3.14's exists() does not dispatch through Path.stat().
+        if not str(path).startswith("/g/data/"):
+            return original_exists(path, *args, **kwargs)
+        try:
+            stat(path)
+        except FileNotFoundError:
+            return False
+        return True
+
     class Dataset:
         variables = {"tas": object()}
 
@@ -41,6 +52,7 @@ def asset_status(tmp_path, monkeypatch):
             pass
 
     monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(Path, "exists", exists)
     monkeypatch.setattr(nightly.xr, "open_dataset", lambda *a, **k: Dataset())
     return errors
 
