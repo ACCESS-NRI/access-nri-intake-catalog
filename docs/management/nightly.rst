@@ -6,6 +6,7 @@ Australia/Brisbane and checks outstanding jobs twice an hour. GitHub schedules
 can be delayed; this is a requested submission time, not a publication deadline.
 The workflow runs only from ``main`` and requires repository variable
 ``GADI_NIGHTLY_ENABLED=true``. Manual dispatch can submit or only check status.
+The polling schedule runs at minutes 11 and 41 UTC each hour.
 
 The NCI submitter must belong to every project in ``bin/build_all.sh`` and have
 read access to every source and metadata file. ``iq82`` supplies compute;
@@ -70,6 +71,39 @@ greater than 1%, newly invalid assets, and one representative asset per source.
 NetCDF/Zarr samples are opened for metadata; this does not read all data values
 or prove every indexed file is readable. Unknown formats fail closed.
 
+Temporary CEMS exclusion
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+The unpublished `7 December 2026 trial report
+<https://github.com/ACCESS-NRI/access-nri-intake-catalog/actions/runs/47732988504>`_
+identified 14,392 entries in ``era5_rt52`` pointing into the empty
+``/g/data/rt52/era5-derived/cems`` tree. The same entries occur in the previous
+public catalog. The nightly worker excludes only these exact, currently absent
+files. The rest of ERA5, the rt52 project, and all other sources remain required.
+
+``nightly_cems.py`` reconstructs the finite manifest: 14 variables (``bi``,
+``bui``, ``danger_risk``, ``dc``, ``dmc``, ``dsr``, ``erc``, ``fdi``, ``ffmc``,
+``fwi``, ``ic``, ``isi``, ``kbdi``, ``sc``), with monthly ``oper`` files from
+January 1979 through January 2021 for ``v3-1`` and through July 2022 for
+``v4-0``. The SHA-256 of sorted paths, each followed by a newline, is
+``0a74dda3b6f2bf4e62b347e32f328069bc861b38cec9cf03dc95733fe3feb108``.
+
+Every listed CEMS path is checked on each build. Restored files are retained;
+missing CEMS paths outside this manifest and permission or I/O errors fail the
+build. The worker refreshes ERA5's searchable metadata after filtering and
+records the excluded paths in ``cems-exclusions.json`` inside the candidate.
+The validation report includes the exclusion count and manifest checksum.
+
+For the row-count comparison, only approved, currently absent rows actually
+present in the previous ERA5 datastore are subtracted from its baseline. The
+1% decrease guard continues to apply to the remaining rows, and all other
+validation checks remain active. Once upstream repairs the files or removes
+the stale entries, review a fresh build and retire this temporary policy.
+Publication does not become enabled by applying the exclusion.
+
+Build and publication controls
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 With ``publish=false``, success means **validated, unpublished**. After several
 successful nights and review of the comparisons, the owner can set
 ``publish=true``. Future jobs then rebase the candidate paths and promote with
@@ -100,6 +134,18 @@ schedules after repository inactivity, that check cannot run either: an
 independent external freshness monitor is needed for an absolute liveness
 guarantee. This deployment does not create an external notification service.
 
+Verify actual schedule delivery in Actions with the ``event:schedule`` filter;
+a successful manual dispatch alone does not verify cron. Runs should still
+appear with skipped jobs when ``GADI_NIGHTLY_ENABLED=false``. If an active
+workflow has no scheduled events, check the default branch and associated
+actor. GitHub documents `changing the cron schedule
+<https://docs.github.com/en/actions/how-tos/troubleshoot-workflows#scheduled-workflow-stopped-running>`_
+as a recovery step for an inactive actor. The polling minutes were changed
+after the initial deployment produced no scheduled events; this is a recovery
+attempt, not a confirmed diagnosis. Observe a scheduled run after merging
+before claiming the schedule is working. The nightly submission time remains
+00:17 Australia/Brisbane.
+
 PBS jobs older than 18 hours, status-service outages, and interrupted
 submissions block further submissions until their state is known. Inspect the
 recorded job ID and queue before any manual cancellation or state repair.
@@ -113,7 +159,8 @@ expire after 30 days. Budget disk usage before enabling daily publication
 Validation before enabling
 --------------------------
 
-Run ``pytest tests/test_nightly.py tests/test_cli.py`` and the repository checks.
+Run ``pytest tests/test_nightly.py tests/test_nightly_cems.py tests/test_cli.py``
+and the repository checks.
 Verify a wrong commit and forbidden SSH command are rejected, a missing project
 stops before qsub, and a PBS environment smoke test succeeds. Then run a complete
 unpublished catalog build. Inspect the comparisons and only enable publication

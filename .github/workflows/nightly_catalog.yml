@@ -3,7 +3,7 @@ name: Nightly Gadi catalog
 on:
   schedule:
     - cron: '17 14 * * *' # 00:17 Australia/Brisbane; version date uses the same zone.
-    - cron: '7,37 * * * *' # Reconcile asynchronous PBS jobs without holding a runner.
+    - cron: '11,41 * * * *' # Reconcile asynchronous PBS jobs without holding a runner.
   workflow_dispatch:
     inputs:
       submit:

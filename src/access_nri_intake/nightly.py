@@ -15,6 +15,9 @@ import polars as pl
 import xarray as xr
 import yaml
 
+from access_nri_intake import nightly_cems
+from access_nri_intake.catalog.manager import CatalogManager
+from access_nri_intake.catalog.translators import Era5Translator
 from access_nri_intake.cli import build, concretize
 from access_nri_intake.utils import get_versioned_schema, load_metadata_yaml
 
@@ -123,13 +126,84 @@ def source_tables(catalog):
     return paths
 
 
-def inspect_source(path, sample):
+def source_table(path):
     descriptor = json.loads(path.read_text())
     table = local_path(descriptor["catalog_file"])
     if not table.is_absolute():
         table = path.parent / table
     if table.suffix != ".parquet":
         raise RuntimeError(f"Expected parquet source: {table}")
+    return descriptor, table
+
+
+def cems_missing_rows(path, *, reject_unknown=True):
+    """Find missing allowlisted files, retaining original strings for filtering."""
+    descriptor, table = source_table(path)
+    column = descriptor["assets"]["column_name"]
+    paths = (
+        pl.scan_parquet(table)
+        .select(column)
+        .filter(pl.col(column).str.contains(nightly_cems.ROOT, literal=True))
+        .collect()[column]
+        .to_list()
+    )
+    canonical = {value: str(local_path(value)) for value in paths}
+    missing = nightly_cems.missing_paths(
+        canonical.values(), reject_unknown=reject_unknown
+    )
+    excluded = {value for value, path in canonical.items() if path in missing}
+    return excluded, sum(value in excluded for value in paths)
+
+
+def exclude_missing_cems(candidate):
+    """Filter only approved absent CEMS files and refresh ERA5 search metadata."""
+    catalog = candidate / "metacatalog.parquet"
+    frame = pl.read_parquet(catalog)
+    source_rows = frame.filter(pl.col("name") == nightly_cems.SOURCE)
+    if source_rows.is_empty():
+        return {}
+    path = source_tables(catalog)[nightly_cems.SOURCE]
+    descriptor, table = source_table(path)
+    # A retained build must be copied and rebased first. Never rewrite its
+    # original datastore or a referenced public/previous-version file.
+    if not table.resolve().is_relative_to(candidate.resolve()):
+        raise RuntimeError("CEMS filtering requires a private candidate datastore")
+    excluded, count = cems_missing_rows(path)
+    report = {
+        "source": nightly_cems.SOURCE,
+        "manifest_sha256": nightly_cems.MANIFEST_SHA256,
+        "excluded_rows": count,
+        "excluded_paths": sorted(excluded),
+    }
+    if not excluded:
+        write_json(candidate / "cems-exclusions.json", report)
+        return report
+    column = descriptor["assets"]["column_name"]
+    kept = pl.read_parquet(table).filter(~pl.col(column).is_in(excluded))
+    if kept.is_empty():
+        raise RuntimeError("CEMS exclusion would empty the ERA5 source")
+    temporary = table.with_suffix(".tmp.parquet")
+    kept.write_parquet(temporary, metadata=pl.read_parquet_metadata(table))
+    temporary.replace(table)
+
+    entry = yaml.safe_load(source_rows["yaml"][0])["sources"][nightly_cems.SOURCE]
+    # Keep the filtered parquet as-is (including its invalid-asset metadata).
+    # CatalogManager still saves the metacatalog as parquet from its path suffix.
+    manager = CatalogManager(path=catalog, use_parquet=False)
+    manager.load(
+        name=nightly_cems.SOURCE,
+        description=entry["description"],
+        path=str(path),
+        metadata=entry["metadata"],
+        translator=Era5Translator,
+    )
+    manager.save()
+    write_json(candidate / "cems-exclusions.json", report)
+    return report
+
+
+def inspect_source(path, sample):
+    descriptor, table = source_table(path)
     lf = pl.scan_parquet(table)
     count = lf.select(pl.len()).collect().item()
     if count == 0:
@@ -165,14 +239,24 @@ def validate(candidate, expected, previous, maximum_drop=0.01):
     previous_tables = (
         source_tables(previous / "metacatalog.parquet") if previous else {}
     )
-    counts, old_counts = {}, {}
+    counts, old_counts, count_adjustments = {}, {}, {}
     for name, path in current_tables.items():
+        if name == nightly_cems.SOURCE:
+            remaining, _ = cems_missing_rows(path)
+            if remaining:
+                raise RuntimeError(
+                    "Candidate still contains approved missing CEMS assets"
+                )
         count, invalid = inspect_source(path, sample=True)
         old_invalid = set()
         if name in previous_tables:
             old_counts[name], old_invalid = inspect_source(
                 previous_tables[name], sample=False
             )
+            if name == nightly_cems.SOURCE:
+                _, count_adjustments[name] = cems_missing_rows(
+                    previous_tables[name], reject_unknown=False
+                )
         if invalid - old_invalid:
             raise RuntimeError(
                 f"New invalid assets in {name}: {len(invalid - old_invalid)}"
@@ -181,8 +265,17 @@ def validate(candidate, expected, previous, maximum_drop=0.01):
     removed = set(previous_tables) - set(current_tables)
     if removed:
         raise RuntimeError(f"Sources disappeared: {sorted(removed)}")
-    check_counts(old_counts, counts, maximum_drop)
-    return {"sources": len(counts), "rows": counts, "previous_rows": old_counts}
+    comparison_counts = {
+        name: count - count_adjustments.get(name, 0)
+        for name, count in old_counts.items()
+    }
+    check_counts(comparison_counts, counts, maximum_drop)
+    return {
+        "sources": len(counts),
+        "rows": counts,
+        "previous_rows": old_counts,
+        "previous_known_missing_rows": count_adjustments,
+    }
 
 
 def publish(candidate, public, version, previous_digest):
@@ -278,7 +371,11 @@ def run_build(run):
             "--strict",
         ]
     )
+    exclusions = exclude_missing_cems(candidate)
     report = validate(candidate, expected, public / previous_version)
+    report["exclusions"] = {
+        k: v for k, v in exclusions.items() if k != "excluded_paths"
+    }
     write_json(run / "validation.json", report)
     if state["publish"]:
         publish(candidate, public, state["version"], previous_digest)
