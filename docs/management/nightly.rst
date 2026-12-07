@@ -6,7 +6,7 @@ Australia/Brisbane and checks outstanding jobs twice an hour. GitHub schedules
 can be delayed; this is a requested submission time, not a publication deadline.
 The workflow runs only from ``main`` and requires repository variable
 ``GADI_NIGHTLY_ENABLED=true``. Manual dispatch can submit or only check status.
-The polling schedule runs at minutes 11 and 41 UTC each hour.
+The polling schedule runs at minutes 13 and 43 UTC each hour.
 
 The NCI submitter must belong to every project in ``bin/build_all.sh`` and have
 read access to every source and metadata file. ``iq82`` supplies compute;
@@ -134,17 +134,28 @@ schedules after repository inactivity, that check cannot run either: an
 independent external freshness monitor is needed for an absolute liveness
 guarantee. This deployment does not create an external notification service.
 
+The workflow file is ``.github/workflows/catalog-nightly.yml``. Its
+``Record workflow trigger`` job records the event type, cron expression, actor,
+commit and build-enable flag even when catalog jobs are disabled. It uses no
+Gadi credentials. Inspect this receipt to distinguish trigger delivery from a
+skipped, queued or failed catalog job.
+
 Verify actual schedule delivery in Actions with the ``event:schedule`` filter;
-a successful manual dispatch alone does not verify cron. Runs should still
-appear with skipped jobs when ``GADI_NIGHTLY_ENABLED=false``. If an active
-workflow has no scheduled events, check the default branch and associated
-actor. GitHub documents `changing the cron schedule
+a successful manual dispatch alone does not verify cron. If an active workflow
+has no scheduled events, check the default branch and associated actor. GitHub
+documents `changing the cron schedule
 <https://docs.github.com/en/actions/how-tos/troubleshoot-workflows#scheduled-workflow-stopped-running>`_
-as a recovery step for an inactive actor. The polling minutes were changed
-after the initial deployment produced no scheduled events; this is a recovery
-attempt, not a confirmed diagnosis. Observe a scheduled run after merging
-before claiming the schedule is working. The nightly submission time remains
-00:17 Australia/Brisbane.
+as a recovery step for an inactive actor.
+
+On 8 December 2026, repository-wide API history still contained no scheduled
+runs, although manual dispatch worked, Actions was enabled, and the cron author
+was active. An earlier disable/re-enable and polling-cron edit had not restored
+delivery. The workflow was moved from ``nightly_catalog.yml`` to this new path,
+and the polling minutes changed, to request a fresh schedule registration.
+This is a recovery attempt, not proof of the underlying GitHub scheduler cause.
+Confirm an actual scheduled run after merging before declaring recovery. The
+nightly submission time remains 00:17 Australia/Brisbane. Publication is still
+controlled separately by the owner-managed Gadi setting.
 
 PBS jobs older than 18 hours, status-service outages, and interrupted
 submissions block further submissions until their state is known. Inspect the
