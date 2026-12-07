@@ -3,7 +3,7 @@ name: Nightly Gadi catalog
 on:
   schedule:
     - cron: '17 14 * * *' # 00:17 Australia/Brisbane; version date uses the same zone.
-    - cron: '11,41 * * * *' # Reconcile asynchronous PBS jobs without holding a runner.
+    - cron: '13,43 * * * *' # Reconcile asynchronous PBS jobs without holding a runner.
   workflow_dispatch:
     inputs:
       submit:
@@ -20,6 +20,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  trigger:
+    name: Record workflow trigger
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Record event and build enablement
+        env:
+          NIGHTLY_ENABLED: ${{ vars.GADI_NIGHTLY_ENABLED }}
+        run: |
+          set -euo pipefail
+          jq '{event: env.GITHUB_EVENT_NAME, schedule: (.schedule // null),
+               actor: env.GITHUB_ACTOR, sha: env.GITHUB_SHA,
+               nightly_enabled: env.NIGHTLY_ENABLED}' "$GITHUB_EVENT_PATH" | tee trigger.json
+          {
+            printf 'Received at %s\n\n' "$(date -u +%FT%TZ)"
+            printf '```json\n'
+            cat trigger.json
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   submit:
     if: >-
       github.ref == 'refs/heads/main' && vars.GADI_NIGHTLY_ENABLED == 'true' &&
