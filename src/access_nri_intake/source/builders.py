@@ -1271,6 +1271,12 @@ class CordexBuilder(BaseBuilder):
             groupby_attrs=[
                 "file_id",
                 "temporal_label",
+                "source_id",
+                "driving_source_id",
+                "domain_id",
+                "driving_experiment_id",
+                "frequency",
+                "variable_id",
             ],
             data_format="netcdf",
             aggregations=[
