@@ -31,7 +31,7 @@ PARTITION_TABLE = {
     "cmip6_fs38": ["realm", "table_id"],
     "cmip5_rr3": ["realm", "table"],
     "cmip5_al33": ["realm", "table"],
-    "narclim2_zz63": ["experiment_id", "frequency"],
+    "narclim2_zz63": ["driving_experiment_id", "frequency"],
     "barpa_py18": ["source_id", "domain_id", "frequency"],
     "qld_fcp2_ig45": ["driving_experiment_id", "frequency"],
     "era5_rt52": ["product", "levtype"],
