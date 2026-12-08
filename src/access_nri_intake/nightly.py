@@ -41,21 +41,27 @@ def local_path(value):
     return Path(value)
 
 
-def build_spec(checkout):
-    """Keep the manual build's config list and PBS storage request authoritative."""
+def build_spec(checkout, profile="full"):
+    """Resolve named subsets; keep the manual script authoritative for full builds."""
+    profiles = json.loads((checkout / "bin/nightly/profiles.json").read_text())
+    if profile not in profiles:
+        raise ValueError("Unknown build profile: " + profile)
+    if profile != "full":
+        return profiles[profile]["configs"], profiles[profile]["storage"]
     script = (checkout / "bin/build_all.sh").read_text()
     configs = shlex.split(re.search(r"^CONFIGS=\((.*?)\)", script, re.M).group(1))
     storage = re.search(r"^#PBS -l storage=(\S+)", script, re.M).group(1)
     return configs, storage
 
 
-def snapshot(checkout, run):
-    configs, storage = build_spec(checkout)
+def snapshot(checkout, run, profile="full"):
+    configs, storage = build_spec(checkout, profile)
     directory = run / "inputs"
     directory.mkdir()
     expected = []
     paths = []
-    manifest = {}
+    profile_path = checkout / "bin/nightly/profiles.json"
+    manifest = {str(profile_path): digest(profile_path)}
     for name in configs:
         config_path = checkout / "config" / name
         config = yaml.safe_load(config_path.read_text())
@@ -96,7 +102,13 @@ def snapshot(checkout, run):
         raise RuntimeError("Duplicate source names in nightly inputs")
     write_json(
         run / "inputs.json",
-        {"sha256": manifest, "expected": expected, "storage": storage},
+        {
+            "profile": profile,
+            "configs": configs,
+            "sha256": manifest,
+            "expected": expected,
+            "storage": storage,
+        },
     )
     return paths, set(expected)
 
@@ -230,7 +242,7 @@ def inspect_source(path, sample):
     return count, set(invalid)
 
 
-def validate(candidate, expected, previous, maximum_drop=0.01):
+def validate(candidate, expected, previous, maximum_drop=0.01, *, subset=False):
     current_tables = source_tables(candidate / "metacatalog.parquet")
     if set(current_tables) != expected:
         raise RuntimeError(
@@ -239,6 +251,12 @@ def validate(candidate, expected, previous, maximum_drop=0.01):
     previous_tables = (
         source_tables(previous / "metacatalog.parquet") if previous else {}
     )
+    if subset:
+        # Only the selected inputs are in scope; still require every expected
+        # source and apply all asset and row-count checks to those sources.
+        previous_tables = {
+            name: path for name, path in previous_tables.items() if name in expected
+        }
     counts, old_counts, count_adjustments = {}, {}, {}
     for name, path in current_tables.items():
         if name == nightly_cems.SOURCE:
@@ -324,8 +342,12 @@ def publish(candidate, public, version, previous_digest):
 
 def run_build(run):
     state = json.loads((run / "state.json").read_text())
-    public = Path(state["public_path"])
+    profile = state.get("profile", "full")
     checkout = run / "code"
+    build_spec(checkout, profile)  # Reject unknown profiles before creating output.
+    # Independent of the controller/settings: a subset can never be published.
+    publish_enabled = state["publish"] and profile == "full"
+    public = Path(state["public_path"])
     candidate_base = run / "candidate"
     candidate_base.mkdir()
     candidate = candidate_base / f".{state['version']}"
@@ -344,13 +366,14 @@ def run_build(run):
     (candidate_base / previous_version).symlink_to(
         public / previous_version, target_is_directory=True
     )
-    configs, expected = snapshot(checkout, run)
+    configs, expected = snapshot(checkout, run, profile)
     write_json(
         run / "environment.json",
         {
             "python": sys.version,
             "commit": state["sha"],
             "module": state["analysis_module"],
+            "profile": profile,
             "packages": {
                 d.metadata["Name"]: d.version
                 for d in importlib.metadata.distributions()
@@ -369,18 +392,23 @@ def run_build(run):
             "--use_parquet",
             "--no_concretize",
             "--strict",
+            *(["--no-reuse"] if profile != "full" else []),
         ]
     )
     exclusions = exclude_missing_cems(candidate)
-    report = validate(candidate, expected, public / previous_version)
+    report = validate(
+        candidate, expected, public / previous_version, subset=profile != "full"
+    )
+    report["profile"] = profile
     report["exclusions"] = {
         k: v for k, v in exclusions.items() if k != "excluded_paths"
     }
     write_json(run / "validation.json", report)
-    if state["publish"]:
+    if publish_enabled:
         publish(candidate, public, state["version"], previous_digest)
     return {
-        "status": "published" if state["publish"] else "validated",
+        "status": "published" if publish_enabled else "validated",
+        "profile": profile,
         "validation": report,
     }
 

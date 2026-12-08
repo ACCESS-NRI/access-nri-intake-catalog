@@ -18,6 +18,14 @@ control = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(control)
 
 
+def copy_profiles(checkout):
+    target = checkout / "bin/nightly/profiles.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(
+        (Path(__file__).parents[1] / "bin/nightly/profiles.json").read_bytes()
+    )
+
+
 def make_catalog(base, names=("example",), rows=10, invalid=()):
     source_dir = base / "source"
     source_dir.mkdir(parents=True)
@@ -94,6 +102,35 @@ def test_validation_compares_raw_rows_and_samples(tmp_path, sample_reader):
     report = nightly.validate(new, {"example"}, old)
     assert report["rows"] == {"example": 99}
     assert report["previous_rows"] == {"example": 100}
+
+
+def test_subset_compares_only_selected_sources(tmp_path, sample_reader):
+    old = make_catalog(tmp_path / "old", names=("example", "other"), rows=100)
+    new = make_catalog(tmp_path / "new", rows=99)
+    report = nightly.validate(new, {"example"}, old, subset=True)
+    assert report["rows"] == {"example": 99}
+    assert report["previous_rows"] == {"example": 100}
+    # Full validation must still reject the same incomplete catalog.
+    with pytest.raises(RuntimeError, match="Sources disappeared"):
+        nightly.validate(new, {"example"}, old)
+
+
+@pytest.mark.parametrize(
+    "problem", ["missing", "unexpected", "drop", "invalid", "asset"]
+)
+def test_subset_keeps_selected_source_checks(tmp_path, sample_reader, problem):
+    old = make_catalog(tmp_path / "old", names=("example", "other"), rows=100)
+    new = make_catalog(
+        tmp_path / "new",
+        names=("example", "unexpected") if problem == "unexpected" else ("example",),
+        rows=50 if problem == "drop" else 100,
+        invalid=["bad.nc"] if problem == "invalid" else [],
+    )
+    if problem == "asset":
+        (new / "asset.nc").unlink()
+    expected = {"example", "missing"} if problem == "missing" else {"example"}
+    with pytest.raises(RuntimeError):
+        nightly.validate(new, expected, old, subset=True)
 
 
 @pytest.mark.parametrize("problem", ["missing", "removed", "drop", "invalid", "asset"])
@@ -238,6 +275,126 @@ def test_missing_project_membership_is_fatal(monkeypatch):
         control.preflight("gdata/jk72")
 
 
+@pytest.mark.parametrize("profile", ["../test", "shackleton;id", ""])
+def test_unknown_profiles_are_rejected_before_submission(tmp_path, profile):
+    with pytest.raises(ValueError, match="Invalid build profile"):
+        control.submit(tmp_path, {}, "a" * 40, "1-1", "2026-12-09", profile)
+    copy_profiles(tmp_path)
+    with pytest.raises(ValueError, match="Unknown build profile"):
+        nightly.build_spec(tmp_path, profile)
+    assert not (tmp_path / "runs").exists()
+
+
+def test_worker_rejects_unknown_profile_before_building(tmp_path):
+    copy_profiles(tmp_path / "code")
+    nightly.write_json(tmp_path / "state.json", {"profile": "unknown", "publish": True})
+    with pytest.raises(ValueError, match="Unknown build profile"):
+        nightly.run_build(tmp_path)
+    assert not (tmp_path / "candidate").exists()
+
+
+@pytest.mark.parametrize("profile", ["full", "shackleton", "cmip7"])
+def test_profiles_agree_on_storage(profile):
+    checkout = Path(__file__).parents[1]
+    configs, storage = nightly.build_spec(checkout, profile)
+    assert storage == control.storage_projects(checkout, profile)
+    if profile == "shackleton":
+        assert configs == ["romsiceshelf.yaml"]
+        assert set(storage.split("+")) == {"gdata/xp65", "gdata/jk72"}
+    if profile == "cmip7":
+        assert configs == ["cmip7.yaml"]
+        assert set(storage.split("+")) == {"gdata/xp65", "gdata/ib12", "gdata/im55"}
+
+
+def test_workflow_choices_match_profile_definitions():
+    checkout = Path(__file__).parents[1]
+    definitions = json.loads((checkout / "bin/nightly/profiles.json").read_text())
+    workflow = yaml.load(
+        (checkout / ".github/workflows/catalog-nightly.yml").read_text(),
+        Loader=yaml.BaseLoader,
+    )
+    choices = workflow["on"]["workflow_dispatch"]["inputs"]["profile"]["options"]
+    assert set(choices) == set(definitions)
+
+
+@pytest.mark.parametrize("profile", ["shackleton", "cmip7", "unknown"])
+def test_subset_submission_is_small_and_never_publishable(
+    tmp_path, monkeypatch, profile
+):
+    (tmp_path / "repository").mkdir()
+    checked_storage = []
+    monkeypatch.setattr(control, "preflight", checked_storage.append)
+
+    def fake_command(args, cwd=None):
+        if args[0].endswith("qsub"):
+            return "123.gadi-pbs"
+        if args[1] == "rev-parse":
+            return "a" * 40
+        if args[1] == "worktree":
+            copy_profiles(Path(args[-2]))
+        return ""
+
+    monkeypatch.setattr(control, "command", fake_command)
+    settings = {"analysis_module": "conda/analysis3-26.11", "publish": True}
+    state = control.submit(tmp_path, settings, "a" * 40, "1-1", "2026-12-09", profile)
+    if profile == "unknown":
+        assert state["status"] == "failed"
+        assert "Unknown build profile" in state["error"]
+        assert state["job_id"] is None
+        assert not (tmp_path / "runs/1-1/build.pbs").exists()
+        return
+    assert state["status"] == "queued"
+    assert state["profile"] == profile
+    assert state["publish"] is False
+    definition = control.profile_settings(tmp_path / "runs/1-1/code", profile)
+    assert checked_storage == [definition["storage"]]
+    script = (tmp_path / "runs/1-1/build.pbs").read_text()
+    for key in ["ncpus", "mem", "walltime"]:
+        assert f"#PBS -l {key}={definition[key]}\n" in script
+    control.write_json(tmp_path / "runs/1-1/result.json", {"status": "validated"})
+    with pytest.raises(ValueError, match="different build profile"):
+        control.submit(tmp_path, settings, "a" * 40, "1-1", "2026-12-09")
+
+
+@pytest.mark.parametrize("profile", [None, "full", "shackleton", "cmip7"])
+def test_subset_does_not_reset_full_catalog_freshness(tmp_path, profile):
+    run = queued_run(tmp_path)
+    state = control.state_for(run)
+    if profile is not None:
+        state["profile"] = profile
+    control.write_json(run / "state.json", state)
+    control.write_json(run / "result.json", {"status": "validated"})
+    control.write_json(
+        tmp_path / "settings.json", {"installed_at": control.time.time() - 72 * 3600}
+    )
+    report = control.poll(tmp_path)
+    assert report["stale"] is (profile not in {None, "full"})
+    assert report["runs"][0]["profile"] == profile
+    for selected in ["shackleton", "cmip7"]:
+        selected_report = control.poll(tmp_path, selected)
+        assert selected_report["stale"] is (profile != selected)
+        assert (selected_report["last_success"] is not None) is (profile == selected)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("ncpus", 0),
+        ("ncpus", "4\necho bad"),
+        ("mem", "16gb\necho bad"),
+        ("walltime", "00:30:00\necho bad"),
+        ("storage", "gdata/xp65\necho bad"),
+    ],
+)
+def test_invalid_profile_resources_cannot_inject_pbs_script(tmp_path, field, value):
+    definition = control.profile_settings(Path(__file__).parents[1], "cmip7")
+    definition[field] = value
+    with pytest.raises(ValueError):
+        control.pbs_script(
+            tmp_path, "conda/analysis3-26.11", definition["storage"], definition
+        )
+
+
 def test_ambiguous_submission_blocks_retries(tmp_path, monkeypatch):
     (tmp_path / "repository").mkdir()
     monkeypatch.setattr(control, "preflight", lambda storage: None)
@@ -248,8 +405,8 @@ def test_ambiguous_submission_blocks_retries(tmp_path, monkeypatch):
         if args[1] == "rev-parse":
             return "a" * 40
         if args[1] == "worktree":
+            copy_profiles(Path(args[-2]))
             directory = Path(args[-2]) / "bin"
-            directory.mkdir(parents=True)
             (directory / "build_all.sh").write_text("#PBS -l storage=gdata/xp65\n")
         return ""
 
@@ -263,8 +420,9 @@ def test_ambiguous_submission_blocks_retries(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("publish_requested", [False, True])
+@pytest.mark.parametrize("profile", ["full", "shackleton", "cmip7"])
 def test_worker_with_real_netcdf_fixtures(
-    tmp_path, test_data, monkeypatch, publish_requested
+    tmp_path, test_data, monkeypatch, publish_requested, profile
 ):
     from access_nri_intake import cli
 
@@ -277,10 +435,19 @@ def test_worker_with_real_netcdf_fixtures(
         source["metadata_yaml"] = str(test_data / source["metadata_yaml"])
         source["path"] = [str(test_data / p) for p in source["path"]]
         source["joblib_parallel_kwargs"] = {"n_jobs": 1}
-    config_path = config_dir / "test.yaml"
+    config_name = {
+        "full": "test.yaml",
+        "shackleton": "romsiceshelf.yaml",
+        "cmip7": "cmip7.yaml",
+    }[profile]
+    config_path = config_dir / config_name
     config_path.write_text(yaml.safe_dump(config))
-    monkeypatch.setattr(
-        nightly, "build_spec", lambda checkout: (["test.yaml"], "gdata/xp65")
+    script_dir = run / "code/bin"
+    copy_profiles(run / "code")
+    # The subset must not even read an unrelated, unavailable config.
+    other = " unavailable.yaml" if profile != "full" else ""
+    (script_dir / "build_all.sh").write_text(
+        f"#PBS -l storage=gdata/xp65\nCONFIGS=( {config_name}{other} )\n"
     )
     public = tmp_path / "public"
     public.mkdir()
@@ -298,6 +465,15 @@ def test_worker_with_real_netcdf_fixtures(
         ]
     )
     original = (public / "catalog.yaml").read_bytes()
+    if profile == "cmip7":
+        # CMIP7 loads existing NCI datastores. Exercise the same loader using
+        # real, locally generated datastores instead of external NCI paths.
+        config["builder"] = None
+        for source in config["sources"]:
+            name = yaml.safe_load(Path(source["metadata_yaml"]).read_text())["name"]
+            source["path"] = [str(public / "v2026-12-05/source" / f"{name}.json")]
+            source.pop("joblib_parallel_kwargs", None)
+        config_path.write_text(yaml.safe_dump(config))
     nightly.write_json(
         run / "state.json",
         {
@@ -305,13 +481,16 @@ def test_worker_with_real_netcdf_fixtures(
             "sha": "a" * 40,
             "version": "v2026-12-06",
             "publish": publish_requested,
+            "profile": profile,
             "analysis_module": "conda/analysis3-26.11",
         },
     )
     result = nightly.run_build(run)
-    assert result["status"] == ("published" if publish_requested else "validated")
+    publish_enabled = publish_requested and profile == "full"
+    assert result["status"] == ("published" if publish_enabled else "validated")
+    assert result["profile"] == profile
     assert result["validation"]["sources"] == len(config["sources"])
-    if publish_requested:
+    if publish_enabled:
         assert (public / "catalog.yaml").read_bytes() != original
         published = public / "v2026-12-06"
         expected = set(nightly.source_tables(published / "metacatalog.parquet"))
@@ -321,5 +500,12 @@ def test_worker_with_real_netcdf_fixtures(
         assert not (public / "v2026-12-06").exists()
         assert (run / "candidate/.v2026-12-06/metacatalog.parquet").exists()
     assert (run / "inputs.json").exists()
-    snapshot_config = yaml.safe_load((run / "inputs/test.yaml").read_text())
-    assert snapshot_config["sources"][0]["joblib_parallel_kwargs"]["n_jobs"] == 1
+    inputs = json.loads((run / "inputs.json").read_text())
+    assert inputs["profile"] == profile
+    registry = run / "code/bin/nightly/profiles.json"
+    assert inputs["sha256"][str(registry)] == nightly.digest(registry)
+    snapshot_config = yaml.safe_load((run / "inputs" / config_name).read_text())
+    if profile == "cmip7":
+        assert snapshot_config["builder"] is None
+    else:
+        assert snapshot_config["sources"][0]["joblib_parallel_kwargs"]["n_jobs"] == 1
