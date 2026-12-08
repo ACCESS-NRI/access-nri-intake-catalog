@@ -10,6 +10,13 @@ on:
         description: Submit a new build (false only checks existing jobs)
         type: boolean
         default: true
+      profile:
+        description: Build scope (shackleton is a small, always unpublished test)
+        type: choice
+        options:
+          - full
+          - shackleton
+        default: full
 
 permissions:
   contents: read
@@ -25,23 +32,33 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     timeout-minutes: 2
+    outputs:
+      profile: ${{ steps.profile.outputs.profile }}
     steps:
       - name: Record event and build enablement
+        id: profile
         env:
           NIGHTLY_ENABLED: ${{ vars.GADI_NIGHTLY_ENABLED }}
+          BUILD_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || vars.GADI_NIGHTLY_PROFILE || 'full' }}
         run: |
           set -euo pipefail
           jq '{event: env.GITHUB_EVENT_NAME, schedule: (.schedule // null),
                actor: env.GITHUB_ACTOR, sha: env.GITHUB_SHA,
-               nightly_enabled: env.NIGHTLY_ENABLED}' "$GITHUB_EVENT_PATH" | tee trigger.json
+               nightly_enabled: env.NIGHTLY_ENABLED,
+               profile: env.BUILD_PROFILE}' "$GITHUB_EVENT_PATH" | tee trigger.json
           {
             printf 'Received at %s\n\n' "$(date -u +%FT%TZ)"
             printf '```json\n'
             cat trigger.json
             printf '```\n'
           } >> "$GITHUB_STEP_SUMMARY"
+          case "$BUILD_PROFILE" in
+            full|shackleton) echo "profile=$BUILD_PROFILE" >> "$GITHUB_OUTPUT" ;;
+            *) echo '::error::Unknown catalog build profile'; exit 1 ;;
+          esac
 
   submit:
+    needs: trigger
     if: >-
       github.ref == 'refs/heads/main' && vars.GADI_NIGHTLY_ENABLED == 'true' &&
       (github.event.schedule == '17 14 * * *' ||
@@ -61,24 +78,28 @@ jobs:
       - name: Submit the exact main commit
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILD_PROFILE: ${{ needs.trigger.outputs.profile }}
         run: |
           set -euo pipefail
           version_date=$(TZ=Australia/Brisbane date +%F)
-          ssh catalog-build "submit $GITHUB_SHA $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT $version_date" > submitted.json
+          ssh catalog-build "submit $GITHUB_SHA $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT $version_date $BUILD_PROFILE" > submitted.json
           cat submitted.json
           status=$(jq -r .status submitted.json)
           commit_state=pending
           if [ "$status" = failed ]; then commit_state=failure; fi
           if [ "$status" = validated ] || [ "$status" = published ]; then commit_state=success; fi
+          context=catalog/nightly
+          if [ "$BUILD_PROFILE" = shackleton ]; then context=catalog/subset; fi
           gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
-            -f state="$commit_state" -f context=catalog/nightly \
-            -f description="Nightly catalog: $status" \
+            -f state="$commit_state" -f context="$context" \
+            -f description="Catalog ($BUILD_PROFILE): $status" \
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
   discover:
-    needs: submit
+    needs: [trigger, submit]
     if: >-
-      always() && github.ref == 'refs/heads/main' && vars.GADI_NIGHTLY_ENABLED == 'true'
+      always() && needs.trigger.result == 'success' &&
+      github.ref == 'refs/heads/main' && vars.GADI_NIGHTLY_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: catalog-nightly
     timeout-minutes: 5
@@ -136,7 +157,7 @@ jobs:
           path: build-report.txt
           retention-days: 30
       - name: Configure mirroring credentials
-        if: matrix.build.status == 'published'
+        if: matrix.build.status == 'published' && (matrix.build.profile == 'full' || !matrix.build.profile)
         env:
           MIRROR_KEY: ${{ secrets.DEPLOY_KEY }}
           MIRROR_HOSTS: ${{ secrets.GADI_KNOWN_HOSTS }}
@@ -159,12 +180,12 @@ jobs:
           printf '%s\n' "$NECTAR_CLOUDS_YAML" > ~/.config/openstack/clouds.yaml
           chmod 600 ~/.config/openstack/clouds.yaml
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
-        if: matrix.build.status == 'published'
+        if: matrix.build.status == 'published' && (matrix.build.profile == 'full' || !matrix.build.profile)
         with:
           environments: default
           frozen: true
       - name: Mirror only the verified published version
-        if: matrix.build.status == 'published'
+        if: matrix.build.status == 'published' && (matrix.build.profile == 'full' || !matrix.build.profile)
         env:
           CATALOG_VERSION: ${{ matrix.build.version }}
         run: pixi run mirror-to-cloud --catalog-version "$CATALOG_VERSION"
@@ -175,6 +196,7 @@ jobs:
           RUN_ID: ${{ matrix.build.run_id }}
           BUILD_SHA: ${{ matrix.build.sha }}
           BUILD_STATUS: ${{ matrix.build.status }}
+          BUILD_PROFILE: ${{ matrix.build.profile || 'full' }}
           STEPS_OK: ${{ job.status == 'success' }}
         run: |
           set -euo pipefail
@@ -182,17 +204,21 @@ jobs:
           [[ "$BUILD_SHA" =~ ^[0-9a-f]{40}$ ]]
           result=success
           if [ "$BUILD_STATUS" = failed ] || [ "$STEPS_OK" != true ]; then result=failure; fi
+          context=catalog/nightly
+          if [ "$BUILD_PROFILE" = shackleton ]; then context=catalog/subset; fi
           gh api "repos/$GITHUB_REPOSITORY/statuses/$BUILD_SHA" \
-            -f state="$result" -f context=catalog/nightly \
-            -f description="Nightly catalog: $BUILD_STATUS; report/mirror: $STEPS_OK" \
+            -f state="$result" -f context="$context" \
+            -f description="Catalog ($BUILD_PROFILE): $BUILD_STATUS; report/mirror: $STEPS_OK" \
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           if [ "$STEPS_OK" = true ]; then ssh catalog-build "ack $RUN_ID"; fi
-          printf 'Catalog build `%s`: **%s**\n' "$RUN_ID" "$BUILD_STATUS" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Catalog build `%s` (%s): **%s**\n' "$RUN_ID" "$BUILD_PROFILE" "$BUILD_STATUS" >> "$GITHUB_STEP_SUMMARY"
           [ "$result" = success ]
 
   freshness:
-    needs: discover
-    if: always() && needs.discover.result == 'success' && needs.discover.outputs.stale == 'true'
+    needs: [trigger, discover]
+    if: >-
+      always() && needs.trigger.outputs.profile == 'full' &&
+      needs.discover.result == 'success' && needs.discover.outputs.stale == 'true'
     runs-on: ubuntu-latest
     steps:
       - run: |

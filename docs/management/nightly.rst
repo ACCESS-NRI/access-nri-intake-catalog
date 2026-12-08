@@ -8,7 +8,7 @@ The workflow runs only from ``main`` and requires repository variable
 ``GADI_NIGHTLY_ENABLED=true``. Manual dispatch can submit or only check status.
 The polling schedule runs at minutes 13 and 43 UTC each hour.
 
-The NCI submitter must belong to every project in ``bin/build_all.sh`` and have
+For a full build, the NCI submitter must belong to every project in ``bin/build_all.sh`` and have
 read access to every source and metadata file. ``iq82`` supplies compute;
 ``xp65`` stores the catalog. The initial deployment uses ``rb5533``. Keep
 ``jk72`` in the required inputs: missing membership must block the build rather
@@ -40,11 +40,13 @@ installed helper, with no forwarding or interactive shell::
 
     restrict,command="/usr/bin/python3 /g/data/xp65/admin/catalog-nightly/rb5533/control.py --root /g/data/xp65/admin/catalog-nightly/rb5533" ssh-ed25519 ... catalog-nightly
 
-The helper accepts only ``submit SHA RUN_ID-ATTEMPT YYYY-MM-DD``, ``poll``,
+The helper accepts only ``submit SHA RUN_ID-ATTEMPT YYYY-MM-DD [PROFILE]``, ``poll``,
 ``log RUN_ID-ATTEMPT`` and ``ack RUN_ID-ATTEMPT``. Submission fetches the trusted
 branch and rejects any other commit. SSH input cannot enable publication,
 choose another repository, execute a shell command, or read arbitrary files.
 Only the account owner should edit the installed helper or settings.
+The optional profile is ``full`` (the default) or ``shackleton``. Install the
+updated helper before dispatching a workflow that supplies the profile argument.
 
 Create GitHub environment ``catalog-nightly``, allowing deployments only from
 ``main`` (no required reviewer for unattended nights). Add environment secrets
@@ -70,6 +72,42 @@ expected source names, removed sources, empty tables, datastore row decreases
 greater than 1%, newly invalid assets, and one representative asset per source.
 NetCDF/Zarr samples are opened for metadata; this does not read all data values
 or prove every indexed file is readable. Unknown formats fail closed.
+
+Small unpublished test builds
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Select ``profile=shackleton`` in the workflow's manual Run workflow form to
+build only ``config/romsiceshelf.yaml``. It currently contains the single
+``shackleton_v4_jk72`` source (26 datastore rows in the December 2026 trial).
+This exercises the same SSH controller, PBS worker, input snapshots, strict
+build, validation, and reporting as a full build. It rebuilds the datastore
+without reuse, requests 2 CPUs, 8 GB of memory and 20 minutes, and requires only
+``xp65`` and ``jk72`` storage access, plus ``iq82`` compute access. Queue delay
+is separate from build time.
+
+The controller and worker both force publication off for this profile, even
+if the owner's setting is ``publish=true``. The output stays in its private
+run directory. Validation compares only the selected sources against the
+previous public catalog, retaining all source-completeness, row-count, invalid
+asset and representative-read checks for those sources. Full builds retain
+their existing checks across the entire catalog.
+
+Subset results use the ``catalog/subset`` commit status and never reset the
+full catalog's freshness clock. The full-catalog freshness failure job is
+omitted when running the subset profile; it resumes when selecting ``full``.
+Subset success does not establish that the full catalog is healthy.
+
+To exercise scheduled submissions with this small build, set repository
+variables ``GADI_NIGHTLY_PROFILE=shackleton`` and ``GADI_NIGHTLY_ENABLED=true``.
+The existing nightly submission and polling crons are unchanged. An unset
+profile variable defaults to ``full``; manual dispatch uses its explicit
+profile choice. Keep the Gadi setting ``publish=false`` throughout testing.
+Restore ``GADI_NIGHTLY_PROFILE=full`` before full nightly validation. The
+enable flag still gates both profiles, including manual submissions.
+
+A manual subset build tests execution, not GitHub cron delivery. Confirm an
+Actions run with ``event=schedule`` and the nightly submission cron receipt to
+verify the schedule itself.
 
 Temporary CEMS exclusion
 ~~~~~~~~~~~~~~~~~~~~~~~~

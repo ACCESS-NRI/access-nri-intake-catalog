@@ -24,7 +24,7 @@ from pathlib import Path
 
 REPOSITORY = "https://github.com/ACCESS-NRI/access-nri-intake-catalog.git"
 SUBMISSION_TIMEOUT = 600
-SUBMIT_ARGUMENTS = 3
+SUBMIT_ARGUMENTS = {3, 4}
 TERMINAL = {"failed", "validated", "published"}
 PUBLIC = "/g/data/xp65/public/apps/access-nri-intake-catalog"
 
@@ -63,7 +63,11 @@ def state_for(run):
     return state
 
 
-def storage_projects(code):
+def storage_projects(code, profile="full"):
+    if profile == "shackleton":
+        return "gdata/xp65+gdata/jk72"
+    if profile != "full":
+        raise ValueError("Unknown build profile: " + profile)
     script = (code / "bin/build_all.sh").read_text()
     return re.search(r"^#PBS -l storage=(\S+)", script, re.M).group(1)
 
@@ -119,7 +123,49 @@ def refresh(run):
     return state_for(run)
 
 
-def submit(root, settings, sha, run_id, date):  # noqa: PLR0912
+def pbs_script(run, module, storage, profile):
+    """Render the same pinned worker launch for full and subset builds."""
+    if not re.fullmatch(r"conda/analysis3-\d\d\.\d\d", module):
+        raise ValueError("Use a versioned analysis3 module")
+    quoted_run = shlex.quote(str(run))
+    return "\n".join(
+        [
+            "#!/bin/bash",
+            "#PBS -P iq82",
+            "#PBS -q normal",
+            "#PBS -l ncpus=" + ("2" if profile == "shackleton" else "48"),
+            "#PBS -l mem=" + ("8gb" if profile == "shackleton" else "192gb"),
+            "#PBS -l walltime="
+            + ("00:20:00" if profile == "shackleton" else "06:00:00"),
+            "#PBS -l jobfs=10gb",
+            "#PBS -l storage=" + storage,
+            "#PBS -j oe",
+            "#PBS -W umask=0022",
+            "#PBS -W block=false",
+            "set -eo pipefail",
+            "source /etc/profile.d/modules.sh",
+            "module purge",
+            "module use /apps/Modules/modulefiles /g/data/xp65/public/modules",
+            "module load openmpi",
+            "export PYTHONNOUSERSITE=1",
+            "export POLARS_MAX_THREADS=${PBS_NCPUS:-1}",
+            "export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1",
+            "export PYTHONPATH=" + quoted_run + "/code/src",
+            "cd " + quoted_run,
+            "/g/data/xp65/public/apps/med_conda_scripts/"
+            + module.split("/")[1]
+            + ".d/bin/python -m access_nri_intake.nightly "
+            + quoted_run,
+            "",
+        ]
+    )
+
+
+def submit(  # noqa: PLR0912, PLR0913, PLR0917
+    root, settings, sha, run_id, date, profile="full"
+):
+    if profile not in {"full", "shackleton"}:
+        raise ValueError("Unknown build profile: " + profile)
     valid_run(run_id)
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("Expected a complete Git commit SHA")
@@ -130,7 +176,10 @@ def submit(root, settings, sha, run_id, date):  # noqa: PLR0912
     runs.mkdir(exist_ok=True)
     run = runs / run_id
     if run.exists():
-        return refresh(run)
+        state = refresh(run)
+        if state.get("profile", "full") != profile:
+            raise ValueError("Run already exists with a different build profile")
+        return state
     for previous in runs.iterdir():
         if (previous / "state.json").exists():
             state = refresh(previous)
@@ -158,7 +207,8 @@ def submit(root, settings, sha, run_id, date):  # noqa: PLR0912
         "status": "preflight",
         "job_id": None,
         "analysis_module": settings["analysis_module"],
-        "publish": settings.get("publish", False),
+        "profile": profile,
+        "publish": settings.get("publish", False) and profile == "full",
         "public_path": PUBLIC,
     }
     write_json(run / "state.json", state)
@@ -168,44 +218,10 @@ def submit(root, settings, sha, run_id, date):  # noqa: PLR0912
             ["git", "worktree", "add", "--detach", str(run / "code"), sha],
             cwd=str(checkout),
         )
-        storage = storage_projects(run / "code")
+        storage = storage_projects(run / "code", profile)
         preflight(storage)
-        module = state["analysis_module"]
-        if not re.fullmatch(r"conda/analysis3-\d\d\.\d\d", module):
-            raise ValueError("Use a versioned analysis3 module")
-        quoted_run = shlex.quote(str(run))
-        script = "\n".join(
-            [
-                "#!/bin/bash",
-                "#PBS -P iq82",
-                "#PBS -q normal",
-                "#PBS -l ncpus=48",
-                "#PBS -l mem=192gb",
-                "#PBS -l walltime=06:00:00",
-                "#PBS -l jobfs=10gb",
-                "#PBS -l storage=" + storage,
-                "#PBS -j oe",
-                "#PBS -W umask=0022",
-                "#PBS -W block=false",
-                "set -eo pipefail",
-                "source /etc/profile.d/modules.sh",
-                "module purge",
-                "module use /apps/Modules/modulefiles /g/data/xp65/public/modules",
-                "module load openmpi",
-                "export PYTHONNOUSERSITE=1",
-                "export POLARS_MAX_THREADS=${PBS_NCPUS:-1}",
-                "export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1",
-                "export PYTHONPATH=" + quoted_run + "/code/src",
-                "cd " + quoted_run,
-                "/g/data/xp65/public/apps/med_conda_scripts/"
-                + module.split("/")[1]
-                + ".d/bin/python -m access_nri_intake.nightly "
-                + quoted_run,
-                "",
-            ]
-        )
         job = run / "build.pbs"
-        job.write_text(script)
+        job.write_text(pbs_script(run, state["analysis_module"], storage, profile))
         submission_started = True
         job_id = command(
             ["/opt/pbs/default/bin/qsub", "-o", str(run / "build.log"), str(job)]
@@ -233,13 +249,24 @@ def poll(root):
         if not (run / "state.json").exists():
             continue
         state = refresh(run)
-        if state["status"] in {"validated", "published"}:
+        if (
+            state["status"] in {"validated", "published"}
+            and state.get("profile", "full") == "full"
+        ):
             successes.append(state["created_at"])
         if state["status"] in TERMINAL and not (run / "acknowledged").exists():
             reports.append(
                 {
                     k: state.get(k)
-                    for k in ("run_id", "sha", "version", "status", "error", "job_id")
+                    for k in (
+                        "run_id",
+                        "sha",
+                        "version",
+                        "status",
+                        "error",
+                        "job_id",
+                        "profile",
+                    )
                 }
             )
         # Only private candidates created by this helper; never published history.
@@ -275,7 +302,7 @@ def main():
     settings = json.loads((root / "settings.json").read_text())
     with (root / "controller.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if action == "submit" and len(values) == SUBMIT_ARGUMENTS:
+        if action == "submit" and len(values) in SUBMIT_ARGUMENTS:
             response = submit(root, settings, *values)
         elif action == "poll" and not values:
             response = poll(root)
