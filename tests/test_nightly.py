@@ -276,6 +276,13 @@ def test_unknown_profiles_are_rejected_before_submission(tmp_path, profile):
     assert not (tmp_path / "runs").exists()
 
 
+def test_worker_rejects_unknown_profile_before_building(tmp_path):
+    nightly.write_json(tmp_path / "state.json", {"profile": "unknown", "publish": True})
+    with pytest.raises(ValueError, match="Unknown build profile"):
+        nightly.run_build(tmp_path)
+    assert not (tmp_path / "candidate").exists()
+
+
 @pytest.mark.parametrize("profile", ["full", "shackleton"])
 def test_profiles_agree_on_storage(profile):
     checkout = Path(__file__).parents[1]
