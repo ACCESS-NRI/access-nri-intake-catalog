@@ -11,11 +11,12 @@ on:
         type: boolean
         default: true
       profile:
-        description: Build scope (shackleton is a small, always unpublished test)
+        description: Build profile (subsets are always unpublished)
         type: choice
         options:
           - full
           - shackleton
+          - cmip7
         default: full
 
 permissions:
@@ -53,7 +54,7 @@ jobs:
             printf '```\n'
           } >> "$GITHUB_STEP_SUMMARY"
           case "$BUILD_PROFILE" in
-            full|shackleton) echo "profile=$BUILD_PROFILE" >> "$GITHUB_OUTPUT" ;;
+            full|shackleton|cmip7) echo "profile=$BUILD_PROFILE" >> "$GITHUB_OUTPUT" ;;
             *) echo '::error::Unknown catalog build profile'; exit 1 ;;
           esac
 
@@ -89,7 +90,7 @@ jobs:
           if [ "$status" = failed ]; then commit_state=failure; fi
           if [ "$status" = validated ] || [ "$status" = published ]; then commit_state=success; fi
           context=catalog/nightly
-          if [ "$BUILD_PROFILE" = shackleton ]; then context=catalog/subset; fi
+          if [ "$BUILD_PROFILE" != full ]; then context="catalog/subset/$BUILD_PROFILE"; fi
           gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
             -f state="$commit_state" -f context="$context" \
             -f description="Catalog ($BUILD_PROFILE): $status" \
@@ -117,9 +118,11 @@ jobs:
           known-hosts: ${{ secrets.GADI_CATALOG_KNOWN_HOSTS }}
       - name: Inspect PBS and durable results
         id: poll
+        env:
+          BUILD_PROFILE: ${{ needs.trigger.outputs.profile }}
         run: |
           set -euo pipefail
-          ssh catalog-build poll > status.json
+          ssh catalog-build "poll $BUILD_PROFILE" > status.json
           echo "runs=$(jq -c .runs status.json)" >> "$GITHUB_OUTPUT"
           echo "stale=$(jq -r .stale status.json)" >> "$GITHUB_OUTPUT"
 
@@ -205,7 +208,7 @@ jobs:
           result=success
           if [ "$BUILD_STATUS" = failed ] || [ "$STEPS_OK" != true ]; then result=failure; fi
           context=catalog/nightly
-          if [ "$BUILD_PROFILE" = shackleton ]; then context=catalog/subset; fi
+          if [ "$BUILD_PROFILE" != full ]; then context="catalog/subset/$BUILD_PROFILE"; fi
           gh api "repos/$GITHUB_REPOSITORY/statuses/$BUILD_SHA" \
             -f state="$result" -f context="$context" \
             -f description="Catalog ($BUILD_PROFILE): $BUILD_STATUS; report/mirror: $STEPS_OK" \
@@ -217,10 +220,11 @@ jobs:
   freshness:
     needs: [trigger, discover]
     if: >-
-      always() && needs.trigger.outputs.profile == 'full' &&
-      needs.discover.result == 'success' && needs.discover.outputs.stale == 'true'
+      always() && needs.discover.result == 'success' && needs.discover.outputs.stale == 'true'
     runs-on: ubuntu-latest
     steps:
-      - run: |
-          echo '::error::No validated nightly catalog in the last 48 hours. Check source access, PBS, and schedule enablement.'
+      - env:
+          BUILD_PROFILE: ${{ needs.trigger.outputs.profile }}
+        run: |
+          echo "::error::No validated catalog for profile $BUILD_PROFILE in the last 48 hours. Check source access, PBS, and schedule enablement."
           exit 1

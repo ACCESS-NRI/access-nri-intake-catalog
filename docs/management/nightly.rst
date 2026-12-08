@@ -8,8 +8,8 @@ The workflow runs only from ``main`` and requires repository variable
 ``GADI_NIGHTLY_ENABLED=true``. Manual dispatch can submit or only check status.
 The polling schedule runs at minutes 13 and 43 UTC each hour.
 
-For a full build, the NCI submitter must belong to every project in ``bin/build_all.sh`` and have
-read access to every source and metadata file. ``iq82`` supplies compute;
+For a full build, the NCI submitter must belong to every project in
+``bin/build_all.sh`` and have read access to every source and metadata file. ``iq82`` supplies compute;
 ``xp65`` stores the catalog. The initial deployment uses ``rb5533``. Keep
 ``jk72`` in the required inputs: missing membership must block the build rather
 than silently omit the Shackleton dataset.
@@ -40,13 +40,15 @@ installed helper, with no forwarding or interactive shell::
 
     restrict,command="/usr/bin/python3 /g/data/xp65/admin/catalog-nightly/rb5533/control.py --root /g/data/xp65/admin/catalog-nightly/rb5533" ssh-ed25519 ... catalog-nightly
 
-The helper accepts only ``submit SHA RUN_ID-ATTEMPT YYYY-MM-DD [PROFILE]``, ``poll``,
+The helper accepts only ``submit SHA RUN_ID-ATTEMPT YYYY-MM-DD [PROFILE]``, ``poll [PROFILE]``,
 ``log RUN_ID-ATTEMPT`` and ``ack RUN_ID-ATTEMPT``. Submission fetches the trusted
 branch and rejects any other commit. SSH input cannot enable publication,
 choose another repository, execute a shell command, or read arbitrary files.
 Only the account owner should edit the installed helper or settings.
-The optional profile is ``full`` (the default) or ``shackleton``. Install the
-updated helper before dispatching a workflow that supplies the profile argument.
+The optional profile is ``full`` (the default), ``shackleton`` or ``cmip7``.
+Install the updated helper before dispatching the updated workflow. Profile
+definitions are read from the verified commit, so no separate profile file
+needs to be installed alongside the helper.
 
 Create GitHub environment ``catalog-nightly``, allowing deployments only from
 ``main`` (no required reviewer for unattended nights). Add environment secrets
@@ -73,37 +75,73 @@ greater than 1%, newly invalid assets, and one representative asset per source.
 NetCDF/Zarr samples are opened for metadata; this does not read all data values
 or prove every indexed file is readable. Unknown formats fail closed.
 
-Small unpublished test builds
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Build profiles
+~~~~~~~~~~~~~~
 
-Select ``profile=shackleton`` in the workflow's manual Run workflow form to
-build only ``config/romsiceshelf.yaml``. It currently contains the single
-``shackleton_v4_jk72`` source (26 datastore rows in the December 2026 trial).
-This exercises the same SSH controller, PBS worker, input snapshots, strict
-build, validation, and reporting as a full build. It rebuilds the datastore
-without reuse, requests 2 CPUs, 8 GB of memory and 20 minutes, and requires only
-``xp65`` and ``jk72`` storage access, plus ``iq82`` compute access. Queue delay
-is separate from build time.
+``bin/nightly/profiles.json`` defines the inputs, storage and PBS resources
+for named builds. The controller and worker read the same file from the exact
+trusted commit. Its checksum is included in ``inputs.json`` and the build
+report. The ``full`` profile takes its config list and storage request from
+``bin/build_all.sh``; its null config/storage fields mean inherit that list.
 
-The controller and worker both force publication off for this profile, even
-if the owner's setting is ``publish=true``. The output stays in its private
-run directory. Validation compares only the selected sources against the
-previous public catalog, retaining all source-completeness, row-count, invalid
-asset and representative-read checks for those sources. Full builds retain
-their existing checks across the entire catalog.
+.. list-table:: Available profiles
+   :header-rows: 1
 
-Subset results use the ``catalog/subset`` commit status and never reset the
-full catalog's freshness clock. The full-catalog freshness failure job is
-omitted when running the subset profile; it resumes when selecting ``full``.
-Subset success does not establish that the full catalog is healthy.
+   * - Profile
+     - Inputs
+     - Storage
+     - PBS request
+   * - ``full``
+     - All configs in ``bin/build_all.sh``
+     - All projects in ``bin/build_all.sh``
+     - 48 CPUs, 192 GB, 6 hours
+   * - ``shackleton``
+     - ``romsiceshelf.yaml``
+     - ``xp65``, ``jk72``
+     - 2 CPUs, 8 GB, 20 minutes
+   * - ``cmip7``
+     - ``cmip7.yaml``
+     - ``xp65``, ``ib12``, ``im55``
+     - 4 CPUs, 16 GB, 30 minutes
 
-To exercise scheduled submissions with this small build, set repository
-variables ``GADI_NIGHTLY_PROFILE=shackleton`` and ``GADI_NIGHTLY_ENABLED=true``.
-The existing nightly submission and polling crons are unchanged. An unset
-profile variable defaults to ``full``; manual dispatch uses its explicit
-profile choice. Keep the Gadi setting ``publish=false`` throughout testing.
-Restore ``GADI_NIGHTLY_PROFILE=full`` before full nightly validation. The
-enable flag still gates both profiles, including manual submissions.
+All profiles use ``iq82`` compute. Queue delay is separate from build time.
+Shackleton contains the single ``shackleton_v4_jk72`` source (26 datastore
+rows in the December 2026 trial). CMIP7 imports NCI's existing catalogs from
+``ib12`` and ``im55`` into the ``cmip7_replicated`` and ``cmip7_australian``
+datastores. It refreshes our copies; generating NCI's upstream catalogs remains
+outside this workflow.
+
+Select a profile in the manual Run workflow form, or set repository variable
+``GADI_NIGHTLY_PROFILE=cmip7`` for CMIP7-only nightly submissions. An unset
+variable defaults to ``full``; manual dispatch uses its explicit choice.
+``GADI_NIGHTLY_ENABLED=true`` gates all submissions and polling, including
+manual runs. The nightly submission and polling crons are unchanged. Keep the
+Gadi setting ``publish=false`` throughout testing.
+
+Every subset rebuilds without datastore reuse and exercises the same SSH,
+PBS, snapshot, strict-build, validation and reporting path. Both the controller
+and worker force publication off for every profile other than ``full``, even
+if the owner's setting is ``publish=true``. A profile definition cannot enable
+subset publication. Outputs remain in private run directories. Validation
+compares selected sources with the previous public catalog and retains source
+completeness, row-count, invalid-asset and representative-read checks. Full
+builds retain all existing whole-catalog checks.
+
+Statuses are ``catalog/nightly`` for full builds and
+``catalog/subset/shackleton`` or ``catalog/subset/cmip7`` for subsets. Polling
+reports all completed jobs but checks freshness only for the selected profile.
+A successful CMIP7 build cannot reset the full or Shackleton freshness clocks.
+The 48-hour failure check applies to whichever profile is selected. Before a
+profile has any successful build, the installation timestamp remains the
+freshness reference; an initial dispatch may therefore alert while its first
+PBS job is still queued. Freshness measures successful builds, not upstream
+data arrival. Choose ``full`` again to resume full-catalog freshness checks.
+
+To add another subset, add its config filenames, storage and resource request
+to ``profiles.json``, then add its name to the workflow's profile choices and
+validation case. No profile-specific worker or controller logic is required.
+Keep full-catalog publication separate: publishing selective updates would
+require assembling and validating a complete catalog first.
 
 A manual subset build tests execution, not GitHub cron delivery. Confirm an
 Actions run with ``event=schedule`` and the nightly submission cron receipt to
@@ -167,7 +205,7 @@ Operations and retention
 
 Inspect Actions artifacts and ``catalog/nightly`` commit status. Enable GitHub
 Actions failure notifications for the responsible maintainers. A status check
-fails when no candidate has validated in 48 hours. If GitHub disables all
+fails when no candidate for the selected profile has validated in 48 hours. If GitHub disables all
 schedules after repository inactivity, that check cannot run either: an
 independent external freshness monitor is needed for an absolute liveness
 guarantee. This deployment does not create an external notification service.

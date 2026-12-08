@@ -1,0 +1,23 @@
+{
+  "full": {
+    "configs": null,
+    "storage": null,
+    "ncpus": 48,
+    "mem": "192gb",
+    "walltime": "06:00:00"
+  },
+  "shackleton": {
+    "configs": ["romsiceshelf.yaml"],
+    "storage": "gdata/xp65+gdata/jk72",
+    "ncpus": 2,
+    "mem": "8gb",
+    "walltime": "00:20:00"
+  },
+  "cmip7": {
+    "configs": ["cmip7.yaml"],
+    "storage": "gdata/xp65+gdata/ib12+gdata/im55",
+    "ncpus": 4,
+    "mem": "16gb",
+    "walltime": "00:30:00"
+  }
+}

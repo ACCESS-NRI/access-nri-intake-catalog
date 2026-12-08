@@ -42,11 +42,12 @@ def local_path(value):
 
 
 def build_spec(checkout, profile="full"):
-    """Keep the manual build's config list and PBS storage request authoritative."""
-    if profile == "shackleton":
-        return ["romsiceshelf.yaml"], "gdata/xp65+gdata/jk72"
-    if profile != "full":
+    """Resolve named subsets; keep the manual script authoritative for full builds."""
+    profiles = json.loads((checkout / "bin/nightly/profiles.json").read_text())
+    if profile not in profiles:
         raise ValueError("Unknown build profile: " + profile)
+    if profile != "full":
+        return profiles[profile]["configs"], profiles[profile]["storage"]
     script = (checkout / "bin/build_all.sh").read_text()
     configs = shlex.split(re.search(r"^CONFIGS=\((.*?)\)", script, re.M).group(1))
     storage = re.search(r"^#PBS -l storage=(\S+)", script, re.M).group(1)
@@ -59,7 +60,8 @@ def snapshot(checkout, run, profile="full"):
     directory.mkdir()
     expected = []
     paths = []
-    manifest = {}
+    profile_path = checkout / "bin/nightly/profiles.json"
+    manifest = {str(profile_path): digest(profile_path)}
     for name in configs:
         config_path = checkout / "config" / name
         config = yaml.safe_load(config_path.read_text())
@@ -341,12 +343,11 @@ def publish(candidate, public, version, previous_digest):
 def run_build(run):
     state = json.loads((run / "state.json").read_text())
     profile = state.get("profile", "full")
-    if profile not in {"full", "shackleton"}:
-        raise ValueError("Unknown build profile: " + profile)
+    checkout = run / "code"
+    build_spec(checkout, profile)  # Reject unknown profiles before creating output.
     # Independent of the controller/settings: a subset can never be published.
     publish_enabled = state["publish"] and profile == "full"
     public = Path(state["public_path"])
-    checkout = run / "code"
     candidate_base = run / "candidate"
     candidate_base.mkdir()
     candidate = candidate_base / f".{state['version']}"
@@ -391,7 +392,7 @@ def run_build(run):
             "--use_parquet",
             "--no_concretize",
             "--strict",
-            *(["--no-reuse"] if profile == "shackleton" else []),
+            *(["--no-reuse"] if profile != "full" else []),
         ]
     )
     exclusions = exclude_missing_cems(candidate)
