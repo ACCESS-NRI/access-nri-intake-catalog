@@ -493,6 +493,12 @@ class TestCatalogMirror:
             # Other exceptions should fail
             (KeyError("Some other exception"), True),
             (ValueError("Object DELETE failed: URL 404 Not Found..."), True),
+            (
+                swiftclient.exceptions.ClientException(
+                    "Some other ClientException"
+                ),
+                False,
+            ),
         ],
     )
     @mock.patch("access_nri_intake.cloud.swiftclient.Connection")
