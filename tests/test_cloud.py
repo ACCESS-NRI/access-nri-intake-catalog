@@ -354,16 +354,26 @@ class TestCatalogMirror:
     @mock.patch("access_nri_intake.cloud.openstack.connect")
     def test_write_to_object_store(self, mock_openstack, mock_swift, tmp_path):
         # Create real files so rglob picks them up
-        (tmp_path / "source").mkdir()
-        (tmp_path / "metacatalog.parquet").touch()
-        (tmp_path / "source" / "ds_a.parquet").touch()
-        (tmp_path / "source" / "ds_a.json").touch()
+        relative_filepaths = [
+            "source/",
+            "metacatalog.parquet",
+            "source/ds_a.parquet",
+            "source/ds_a.json",
+        ]
+        for f in relative_filepaths:
+            if f[-1] == '/':
+                (tmp_path / f).mkdir()
+            else:
+                (tmp_path / f).touch()
 
         mock_openstack.return_value.session.get_endpoint.return_value = (
             "https://fake-endpoint"
         )
         mock_openstack.return_value.session.get_token.return_value = "fake-token"
         mock_conn = mock_swift.return_value
+
+        # get_container expects (response_header, container list), only 'name' in used
+        mock_conn.get_container.return_value = None, [{"name": p} for p in relative_filepaths]
 
         cat_mirror = CatalogMirror()
         cat_mirror.local_mirror_path = tmp_path
