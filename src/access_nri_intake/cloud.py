@@ -548,6 +548,22 @@ class CatalogMirror:
 
         logger.info("Successfully uploaded %d files to object storage", len(objects))
 
+        # Delete defunct files from the bucket
+        # Get a list of files from the bucket
+        _, bucket_contents = conn.get_container(BUCKET_NAME, full_listing=True)
+        b_paths = [b_obj['name'] for b_obj in bucket_contents]
+        local_files = [str(obj.relative_to(self.local_mirror_path)) for obj in objects]
+
+        bucket_files_to_delete = [b_path for b_path in b_paths if b_path not in local_files]
+            # Any bucket file not present locally is defunct
+
+        for b_file in bucket_files_to_delete:
+            logger.warning("Deleting defunct file {b_file} from bucket")
+            #conn.delete_object(
+            #    container=BUCKET_NAME,
+            #    obj=b_file,
+            #)
+
 
 def mirror_catalog(argv: Sequence[str] | None = None) -> None:
     """CLI entry point for mirroring the intake catalog."""
