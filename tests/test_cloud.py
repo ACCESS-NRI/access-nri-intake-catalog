@@ -373,7 +373,7 @@ class TestCatalogMirror:
         mock_openstack.return_value.session.get_token.return_value = "fake-token"
         mock_conn = mock_swift.return_value
 
-        # get_container expects (response_header, container list), only 'name' in used
+        # get_container expects (response_header, container list), only 'name' is used
         mock_conn.get_container.return_value = None, [
             {"name": p} for p in relative_filepaths
         ]
