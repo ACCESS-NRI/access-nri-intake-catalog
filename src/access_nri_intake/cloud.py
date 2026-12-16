@@ -560,7 +560,7 @@ class CatalogMirror:
         # Any bucket file not present locally is defunct
 
         for b_file in bucket_files_to_delete:
-            logger.warning("Deleting defunct file {b_file} from bucket")
+            logger.info(f"Deleting defunct object from bucket: {b_file}")
             # conn.delete_object(
             #    container=BUCKET_NAME,
             #    obj=b_file,
