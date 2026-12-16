@@ -572,10 +572,15 @@ class CatalogMirror:
 
         for b_file in bucket_files_to_delete:
             logger.info(f"Deleting defunct object from bucket: {b_file}")
-            conn.delete_object(
-                container=BUCKET_NAME,
-                obj=b_file,
-            )
+            try:
+                conn.delete_object(
+                    container=BUCKET_NAME,
+                    obj=b_file,
+                )
+            except swiftclient.exceptions.ClientException as e:
+                # Ignore the error if the target is missing
+                if "404 Not Found" not in str(e):
+                    raise e
 
 
 def mirror_catalog(argv: Sequence[str] | None = None) -> None:
