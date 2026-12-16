@@ -361,7 +361,7 @@ class TestCatalogMirror:
             "source/ds_a.json",
         ]
         for f in relative_filepaths:
-            if f[-1] == '/':
+            if f[-1] == "/":
                 (tmp_path / f).mkdir()
             else:
                 (tmp_path / f).touch()
@@ -373,7 +373,9 @@ class TestCatalogMirror:
         mock_conn = mock_swift.return_value
 
         # get_container expects (response_header, container list), only 'name' in used
-        mock_conn.get_container.return_value = None, [{"name": p} for p in relative_filepaths]
+        mock_conn.get_container.return_value = None, [
+            {"name": p} for p in relative_filepaths
+        ]
 
         cat_mirror = CatalogMirror()
         cat_mirror.local_mirror_path = tmp_path
