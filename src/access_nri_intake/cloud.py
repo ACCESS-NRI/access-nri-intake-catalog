@@ -556,7 +556,14 @@ class CatalogMirror:
         # Get a relative list of local files and dirs
         # Suffix dirs with '/' to match get_container()
         local_files_dirs = [f for f in Path(self.local_mirror_path).rglob("*")]
-        local_files_dirs = [str(f.relative_to(self.local_mirror_path)) if f.is_file() else str(f.relative_to(self.local_mirror_path)) + "/" for f in local_files_dirs]
+        local_files_dirs = [
+            (
+                str(f.relative_to(self.local_mirror_path))
+                if f.is_file()
+                else str(f.relative_to(self.local_mirror_path)) + "/"
+            )
+            for f in local_files_dirs
+        ]
 
         # Any bucket file not present locally is defunct and should be deleted
         bucket_files_to_delete = [

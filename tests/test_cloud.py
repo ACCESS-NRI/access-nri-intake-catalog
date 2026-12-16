@@ -419,24 +419,36 @@ class TestCatalogMirror:
             (["file1"], ["file1", "file2"], ["file2"]),
             # Defunct file in dir
             (
-                ["file1", "dir/", "dir/file2",],
+                [
+                    "file1",
+                    "dir/",
+                    "dir/file2",
+                ],
                 ["file1", "dir/", "dir/file3"],
-                ["dir/file3"]
+                ["dir/file3"],
             ),
             # Defunct dir
             (
                 ["file1"],
                 ["file1", "dir/", "dir/file2", "dir/file3"],
-                ["dir/", "dir/file2", "dir/file3"]
+                ["dir/", "dir/file2", "dir/file3"],
             ),
-        ]
+        ],
     )
     @mock.patch("access_nri_intake.cloud.swiftclient.Connection")
     @mock.patch("access_nri_intake.cloud.openstack.connect")
-    def test_defunct_file_delete(self, mock_openstack, mock_swift, tmp_path, local_files, bucket_files, deleted_files):
+    def test_defunct_file_delete(
+        self,
+        mock_openstack,
+        mock_swift,
+        tmp_path,
+        local_files,
+        bucket_files,
+        deleted_files,
+    ):
         # Create real files so rglob picks them up
         for f in local_files:
-            if f[-1] == '/':
+            if f[-1] == "/":
                 # Use a slash to denote directories
                 (tmp_path / f).mkdir()
             else:
@@ -451,7 +463,9 @@ class TestCatalogMirror:
         # get_container expects (response_header, container list), only 'name' in used
         # get_container is called after files are uploaded so simulate this by merging lists
         merged_file_list = list(set(local_files + bucket_files))
-        mock_conn.get_container.return_value = None, [{"name": p} for p in merged_file_list]
+        mock_conn.get_container.return_value = None, [
+            {"name": p} for p in merged_file_list
+        ]
 
         cat_mirror = CatalogMirror()
         cat_mirror.local_mirror_path = tmp_path
@@ -459,7 +473,9 @@ class TestCatalogMirror:
 
         # Check all the deleted_files were deleted
         assert mock_conn.delete_object.call_count == len(deleted_files)
-        delete_calls = [call.kwargs["obj"] for call in mock_conn.delete_object.call_args_list]
+        delete_calls = [
+            call.kwargs["obj"] for call in mock_conn.delete_object.call_args_list
+        ]
         for f in deleted_files:
             assert f in delete_calls
 
