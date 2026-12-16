@@ -548,6 +548,40 @@ class CatalogMirror:
 
         logger.info("Successfully uploaded %d files to object storage", len(objects))
 
+        # Delete defunct files from the bucket
+        # Get a list of files from the bucket
+        _, bucket_contents = conn.get_container(BUCKET_NAME, full_listing=True)
+        b_paths = [b_obj["name"] for b_obj in bucket_contents]
+
+        # Get a relative list of local files and dirs
+        # Suffix dirs with '/' to match get_container()
+        local_files_dirs = [f for f in Path(self.local_mirror_path).rglob("*")]
+        local_files_dirs = [
+            (
+                str(f.relative_to(self.local_mirror_path))
+                if f.is_file()
+                else str(f.relative_to(self.local_mirror_path)) + "/"
+            )
+            for f in local_files_dirs
+        ]
+
+        # Any bucket file not present locally is defunct and should be deleted
+        bucket_files_to_delete = [
+            b_path for b_path in b_paths if b_path not in local_files_dirs
+        ]
+
+        for b_file in bucket_files_to_delete:
+            logger.info(f"Deleting defunct object from bucket: {b_file}")
+            try:
+                conn.delete_object(
+                    container=BUCKET_NAME,
+                    obj=b_file,
+                )
+            except swiftclient.exceptions.ClientException as e:
+                # Ignore the error if the target is missing
+                if "404 Not Found" not in str(e):
+                    raise e
+
 
 def mirror_catalog(argv: Sequence[str] | None = None) -> None:
     """CLI entry point for mirroring the intake catalog."""

@@ -9,6 +9,7 @@ from unittest import mock
 
 import polars as pl
 import pytest
+import swiftclient
 
 from access_nri_intake.cloud import PARTITION_TABLE, CatalogMirror, mirror_catalog
 
@@ -354,16 +355,28 @@ class TestCatalogMirror:
     @mock.patch("access_nri_intake.cloud.openstack.connect")
     def test_write_to_object_store(self, mock_openstack, mock_swift, tmp_path):
         # Create real files so rglob picks them up
-        (tmp_path / "source").mkdir()
-        (tmp_path / "metacatalog.parquet").touch()
-        (tmp_path / "source" / "ds_a.parquet").touch()
-        (tmp_path / "source" / "ds_a.json").touch()
+        relative_filepaths = [
+            "source/",
+            "metacatalog.parquet",
+            "source/ds_a.parquet",
+            "source/ds_a.json",
+        ]
+        for f in relative_filepaths:
+            if f[-1] == "/":
+                (tmp_path / f).mkdir()
+            else:
+                (tmp_path / f).touch()
 
         mock_openstack.return_value.session.get_endpoint.return_value = (
             "https://fake-endpoint"
         )
         mock_openstack.return_value.session.get_token.return_value = "fake-token"
         mock_conn = mock_swift.return_value
+
+        # get_container expects (response_header, container list), only 'name' is used
+        mock_conn.get_container.return_value = None, [
+            {"name": p} for p in relative_filepaths
+        ]
 
         cat_mirror = CatalogMirror()
         cat_mirror.local_mirror_path = tmp_path
@@ -397,6 +410,137 @@ class TestCatalogMirror:
         assert actual_rel_paths == expected_rel_paths
         for call in mock_conn.put_object.call_args_list:
             assert call.kwargs["container"] == "access-nri-intake-catalog"
+
+    @pytest.mark.parametrize(
+        "local_files, bucket_files, deleted_files",
+        [
+            # No change
+            (["file1"], ["file1"], []),
+            # 1 defunct file
+            (["file1"], ["file1", "file2"], ["file2"]),
+            # Defunct file in dir
+            (
+                [
+                    "file1",
+                    "dir/",
+                    "dir/file2",
+                ],
+                ["file1", "dir/", "dir/file3"],
+                ["dir/file3"],
+            ),
+            # Defunct dir
+            (
+                ["file1"],
+                ["file1", "dir/", "dir/file2", "dir/file3"],
+                ["dir/", "dir/file2", "dir/file3"],
+            ),
+        ],
+    )
+    @mock.patch("access_nri_intake.cloud.swiftclient.Connection")
+    @mock.patch("access_nri_intake.cloud.openstack.connect")
+    def test_defunct_file_delete(
+        self,
+        mock_openstack,
+        mock_swift,
+        tmp_path,
+        local_files,
+        bucket_files,
+        deleted_files,
+    ):
+        # Create real files so rglob picks them up
+        for f in local_files:
+            if f[-1] == "/":
+                # Use a slash to denote directories
+                (tmp_path / f).mkdir()
+            else:
+                (tmp_path / f).touch()
+
+        mock_openstack.return_value.session.get_endpoint.return_value = (
+            "https://fake-endpoint"
+        )
+        mock_openstack.return_value.session.get_token.return_value = "fake-token"
+        mock_conn = mock_swift.return_value
+
+        # get_container expects (response_header, container list), only 'name' in used
+        # get_container is called after files are uploaded so simulate this by merging lists
+        merged_file_list = list(set(local_files + bucket_files))
+        mock_conn.get_container.return_value = None, [
+            {"name": p} for p in merged_file_list
+        ]
+
+        cat_mirror = CatalogMirror()
+        cat_mirror.local_mirror_path = tmp_path
+        cat_mirror.write_to_object_storage()
+
+        # Check all the deleted_files were deleted
+        assert mock_conn.delete_object.call_count == len(deleted_files)
+        delete_calls = [
+            call.kwargs["obj"] for call in mock_conn.delete_object.call_args_list
+        ]
+        for f in deleted_files:
+            assert f in delete_calls
+
+    @pytest.mark.parametrize(
+        "exc, should_fail",
+        [
+            # If there's a 404 then there's nothing to delete so don't fail
+            (
+                swiftclient.exceptions.ClientException(
+                    "Object DELETE failed: URL 404 Not Found..."
+                ),
+                False,
+            ),
+            # Other exceptions should fail
+            (KeyError("Some other exception"), True),
+            (ValueError("Object DELETE failed: URL 404 Not Found..."), True),
+            (
+                swiftclient.exceptions.ClientException("Some other ClientException"),
+                True,
+            ),
+        ],
+    )
+    @mock.patch("access_nri_intake.cloud.swiftclient.Connection")
+    @mock.patch("access_nri_intake.cloud.openstack.connect")
+    def test_delete_filenotfound(
+        self, mock_openstack, mock_swift, tmp_path, exc, should_fail
+    ):
+        # Create real files so rglob picks them up
+        local_files = [
+            "source/",
+            "metacatalog.parquet",
+            "source/ds_a.parquet",
+            "source/ds_a.json",
+        ]
+
+        for f in local_files:
+            if f[-1] == "/":
+                # Use a slash to denote directories
+                (tmp_path / f).mkdir()
+            else:
+                (tmp_path / f).touch()
+
+        mock_openstack.return_value.session.get_endpoint.return_value = (
+            "https://fake-endpoint"
+        )
+        mock_openstack.return_value.session.get_token.return_value = "fake-token"
+        mock_conn = mock_swift.return_value
+
+        # get_container expects (response_header, container list), only 'name' in used
+        # get_container is called after files are uploaded so simulate this by merging lists
+        # Ensure files get deleted
+        bucket_files = ["deleteme.parquet"]
+        mock_conn.get_container.return_value = None, [{"name": p} for p in bucket_files]
+
+        mock_conn.delete_object.side_effect = exc
+
+        cat_mirror = CatalogMirror()
+        cat_mirror.local_mirror_path = tmp_path
+
+        if should_fail:
+            with pytest.raises(type(exc)):
+                cat_mirror.write_to_object_storage()
+        else:
+            cat_mirror.write_to_object_storage()
 
     @mock.patch("access_nri_intake.cloud.Connection")
     def test_mirror_intake_catalog(self, mock_connection, tmp_path):
