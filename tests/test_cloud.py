@@ -484,22 +484,29 @@ class TestCatalogMirror:
         "exc, should_fail",
         [
             # If there's a 404 then there's nothing to delete so don't fail
-            (swiftclient.exceptions.ClientException("Object DELETE failed: URL 404 Not Found..."), False),
+            (
+                swiftclient.exceptions.ClientException(
+                    "Object DELETE failed: URL 404 Not Found..."
+                ),
+                False,
+            ),
             # Other exceptions should fail
             (KeyError("Some other exception"), True),
             (ValueError("Object DELETE failed: URL 404 Not Found..."), True),
-        ]
+        ],
     )
     @mock.patch("access_nri_intake.cloud.swiftclient.Connection")
     @mock.patch("access_nri_intake.cloud.openstack.connect")
-    def test_delete_filenotfound(self, mock_openstack, mock_swift, tmp_path, exc, should_fail):
+    def test_delete_filenotfound(
+        self, mock_openstack, mock_swift, tmp_path, exc, should_fail
+    ):
         # Create real files so rglob picks them up
         local_files = [
             "source/",
             "metacatalog.parquet",
             "source/ds_a.parquet",
             "source/ds_a.json",
-        ]  
+        ]
 
         for f in local_files:
             if f[-1] == "/":
@@ -518,9 +525,7 @@ class TestCatalogMirror:
         # get_container is called after files are uploaded so simulate this by merging lists
         # Ensure files get deleted
         bucket_files = ["deleteme.parquet"]
-        mock_conn.get_container.return_value = None, [
-            {"name": p} for p in bucket_files
-        ]
+        mock_conn.get_container.return_value = None, [{"name": p} for p in bucket_files]
 
         mock_conn.delete_object.side_effect = exc
 
