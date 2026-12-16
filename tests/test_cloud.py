@@ -410,6 +410,59 @@ class TestCatalogMirror:
         for call in mock_conn.put_object.call_args_list:
             assert call.kwargs["container"] == "access-nri-intake-catalog"
 
+    @pytest.mark.parametrize(
+        "local_files, bucket_files, deleted_files",
+        [
+            # No change
+            (["file1"], ["file1"], []),
+            # 1 defunct file
+            (["file1"], ["file1", "file2"], ["file2"]),
+            # Defunct file in dir
+            (
+                ["file1", "dir/", "dir/file2",],
+                ["file1", "dir/", "dir/file3"],
+                ["dir/file3"]
+            ),
+            # Defunct dir
+            (
+                ["file1"],
+                ["file1", "dir/", "dir/file2", "dir/file3"],
+                ["dir/", "dir/file2", "dir/file3"]
+            ),
+        ]
+    )
+    @mock.patch("access_nri_intake.cloud.swiftclient.Connection")
+    @mock.patch("access_nri_intake.cloud.openstack.connect")
+    def test_defunct_file_delete(self, mock_openstack, mock_swift, tmp_path, local_files, bucket_files, deleted_files):
+        # Create real files so rglob picks them up
+        for f in local_files:
+            if f[-1] == '/':
+                # Use a slash to denote directories
+                (tmp_path / f).mkdir()
+            else:
+                (tmp_path / f).touch()
+
+        mock_openstack.return_value.session.get_endpoint.return_value = (
+            "https://fake-endpoint"
+        )
+        mock_openstack.return_value.session.get_token.return_value = "fake-token"
+        mock_conn = mock_swift.return_value
+
+        # get_container expects (response_header, container list), only 'name' in used
+        # get_container is called after files are uploaded so simulate this by merging lists
+        merged_file_list = list(set(local_files + bucket_files))
+        mock_conn.get_container.return_value = None, [{"name": p} for p in merged_file_list]
+
+        cat_mirror = CatalogMirror()
+        cat_mirror.local_mirror_path = tmp_path
+        cat_mirror.write_to_object_storage()
+
+        # Check all the deleted_files were deleted
+        assert mock_conn.delete_object.call_count == len(deleted_files)
+        delete_calls = [call.kwargs["obj"] for call in mock_conn.delete_object.call_args_list]
+        for f in deleted_files:
+            assert f in delete_calls
+
     @mock.patch("access_nri_intake.cloud.Connection")
     def test_mirror_intake_catalog(self, mock_connection, tmp_path):
         mock_conn = mock_connection.return_value
