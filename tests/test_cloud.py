@@ -494,9 +494,7 @@ class TestCatalogMirror:
             (KeyError("Some other exception"), True),
             (ValueError("Object DELETE failed: URL 404 Not Found..."), True),
             (
-                swiftclient.exceptions.ClientException(
-                    "Some other ClientException"
-                ),
+                swiftclient.exceptions.ClientException("Some other ClientException"),
                 False,
             ),
         ],
